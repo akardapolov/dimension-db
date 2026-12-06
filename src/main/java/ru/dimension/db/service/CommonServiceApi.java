@@ -40,6 +40,7 @@ import ru.dimension.db.storage.bdb.entity.column.EColumn;
 import ru.dimension.db.storage.helper.EnumHelper;
 import ru.dimension.db.util.CachedLastLinkedHashMap;
 import ru.dimension.db.util.DateHelper;
+import ru.dimension.db.util.MapArrayUtil;
 
 @Log4j2
 public abstract class CommonServiceApi {
@@ -540,18 +541,18 @@ public abstract class CommonServiceApi {
     Set<String> filterKeys = getFilterDataForProfile(cProfile, compositeFilter);
 
     for (Map.Entry<String, Map<String, Integer>> entry : mapFinalIn.entrySet()) {
-      Map<String, Long> parsedMap = parsedMap(entry.getKey());
+      Map<String, Number> parsedMap = parsedMap(entry.getKey());
       if (parsedMap.isEmpty()) {
         for (Map.Entry<String, Integer> innerEntry : entry.getValue().entrySet()) {
           setMapValue(mapFinalOut, Mapper.STRING_NULL, innerEntry.getKey(), innerEntry.getValue());
         }
       } else {
-        for (Map.Entry<String, Long> parsedEntry : parsedMap.entrySet()) {
+        for (Map.Entry<String, Number> parsedEntry : parsedMap.entrySet()) {
           String mapKey = parsedEntry.getKey();
           if (filterKeys == null || filterKeys.contains(mapKey)) {
             for (Map.Entry<String, Integer> innerEntry : entry.getValue().entrySet()) {
               setMapValue(mapFinalOut, mapKey, innerEntry.getKey(),
-                          Math.toIntExact(parsedEntry.getValue()) * innerEntry.getValue());
+                          multiplySafe(toSafeInt(parsedEntry.getValue()), innerEntry.getValue()));
             }
           }
         }
@@ -566,15 +567,15 @@ public abstract class CommonServiceApi {
     Set<String> filterKeys = getFilterDataForProfile(cProfile, compositeFilter);
     for (Map.Entry<String, Map<String, Integer>> entry : mapFinalIn.entrySet()) {
       for (Map.Entry<String, Integer> innerEntry : entry.getValue().entrySet()) {
-        Map<String, Long> parsedMap = parsedMap(innerEntry.getKey());
+        Map<String, Number> parsedMap = parsedMap(innerEntry.getKey());
         if (parsedMap.isEmpty()) {
           setMapValue(mapFinalOut, entry.getKey(), Mapper.STRING_NULL, innerEntry.getValue());
         } else {
-          for (Map.Entry<String, Long> parsedEntry : parsedMap.entrySet()) {
+          for (Map.Entry<String, Number> parsedEntry : parsedMap.entrySet()) {
             String mapKey = parsedEntry.getKey();
             if (filterKeys == null || filterKeys.contains(mapKey)) {
               setMapValue(mapFinalOut, entry.getKey(), mapKey,
-                          Math.toIntExact(parsedEntry.getValue()) * innerEntry.getValue());
+                          multiplySafe(toSafeInt(parsedEntry.getValue()), innerEntry.getValue()));
             }
           }
         }
@@ -582,13 +583,41 @@ public abstract class CommonServiceApi {
     }
   }
 
-  private Map<String, Long> parsedMap(String input) {
+  private Map<String, Number> parsedMap(String input) {
     return parseStringToTypedMap(
         input,
         String::new,
-        Long::parseLong,
+        MapArrayUtil::parseNumber,
         "="
     );
+  }
+
+  private static int toSafeInt(Number value) {
+    if (value == null) {
+      return 1;
+    }
+
+    double doubleValue = value.doubleValue();
+    if (doubleValue >= Integer.MAX_VALUE) {
+      return Integer.MAX_VALUE;
+    }
+    if (doubleValue <= 0d) {
+      return 0;
+    }
+
+    return (int) Math.round(doubleValue);
+  }
+
+  private static int multiplySafe(int multiplier,
+                                  int count) {
+    long result = (long) multiplier * count;
+    return result >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) result;
+  }
+
+  private static int addSafe(int left,
+                             int right) {
+    long result = (long) left + right;
+    return result >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) result;
   }
 
   protected <T> void fillArrayList(List<List<T>> array,
@@ -862,7 +891,7 @@ public abstract class CommonServiceApi {
       return false;
     }
     try {
-      Map<String, Long> parsedMap = parseStringToTypedMap(rawValue, String::new, Long::parseLong, "=");
+      Map<String, Number> parsedMap = parseStringToTypedMap(rawValue, String::new, MapArrayUtil::parseNumber, "=");
       for (String key : filterKeys) {
         if (key != null && parsedMap.containsKey(key.trim())) {
           return true;
@@ -920,26 +949,25 @@ public abstract class CommonServiceApi {
 
   protected void processMapValue(String value, Map<String, Integer> valueCounts, CProfile cProfile, CompositeFilter compositeFilter) {
     try {
-      Map<String, Long> parsedMap = parseStringToTypedMap(
+      Map<String, Number> parsedMap = parseStringToTypedMap(
           value,
           String::new,
-          Long::parseLong,
+          MapArrayUtil::parseNumber,
           "="
       );
 
       Set<String> filterKeys = getFilterDataForProfile(cProfile, compositeFilter);
 
-      for (Map.Entry<String, Long> mapEntry : parsedMap.entrySet()) {
+      for (Map.Entry<String, Number> mapEntry : parsedMap.entrySet()) {
         String mapKey = mapEntry.getKey();
         if (filterKeys == null || filterKeys.contains(mapKey)) {
-          long multiplier = mapEntry.getValue() != null ? mapEntry.getValue() : 1;
-          valueCounts.merge(mapKey, (int) multiplier, Integer::sum);
+          valueCounts.merge(mapKey, toSafeInt(mapEntry.getValue()), CommonServiceApi::addSafe);
         }
       }
     } catch (Exception e) {
       log.warn("Failed to parse map value: '{}' for column {}", value, cProfile.getColName(), e);
       if(getFilterDataForProfile(cProfile, compositeFilter) == null) {
-        valueCounts.merge(value, 1, Integer::sum);
+        valueCounts.merge(value, 1, CommonServiceApi::addSafe);
       }
     }
   }

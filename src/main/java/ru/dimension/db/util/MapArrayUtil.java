@@ -41,7 +41,11 @@ public class MapArrayUtil {
                                                        ValueParser<V> valueParser,
                                                        String KVDelimiter) {
     Map<K, V> map = new HashMap<>();
-    Pattern p = Pattern.compile("([\\w]+)" + KVDelimiter + "([0-9]+\\.?[0-9]*)");
+    String quotedDelimiter = Pattern.quote(KVDelimiter);
+    String keyPattern = "[^" + quotedDelimiter + ",{}\\r\\n\\s][^" + quotedDelimiter + ",{}\\r\\n]*?";
+    String valuePattern = "[-+]?[0-9]+(?:\\.[0-9]+)?(?:[eE][-+]?[0-9]+)?";
+
+    Pattern p = Pattern.compile("(" + keyPattern + ")\\s*" + quotedDelimiter + "\\s*(" + valuePattern + ")");
     Matcher m = p.matcher(input);
 
     while (m.find()) {
@@ -51,6 +55,18 @@ public class MapArrayUtil {
     }
 
     return map;
+  }
+
+  public static Number parseNumber(String input) {
+    if (input.indexOf('.') >= 0 || input.indexOf('e') >= 0 || input.indexOf('E') >= 0) {
+      return Double.valueOf(input);
+    }
+
+    try {
+      return Long.valueOf(input);
+    } catch (NumberFormatException e) {
+      return Double.valueOf(input);
+    }
   }
 
   public static String[] parseStringToTypedArray(String input,

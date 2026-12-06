@@ -50,6 +50,7 @@ import ru.dimension.db.storage.bdb.entity.Metadata;
 import ru.dimension.db.storage.bdb.entity.MetadataKey;
 import ru.dimension.db.storage.format.StorageContext;
 import ru.dimension.db.storage.format.StorageManager;
+import ru.dimension.db.util.MapArrayUtil;
 import ru.dimension.db.util.PercentileUtil;
 
 @Log4j2
@@ -90,7 +91,9 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
       throw new SqlColMetadataException("Not supported for timestamp column..");
     }
 
-    if (groupFunction == GroupFunction.SUM || groupFunction == GroupFunction.AVG) {
+    boolean mapColumn = DataType.MAP.equals(cProfile.getCsType().getDType());
+
+    if (!mapColumn && (groupFunction == GroupFunction.SUM || groupFunction == GroupFunction.AVG)) {
       CType cType = cProfile.getCsType().getCType();
       if (!(cType == CType.INT || cType == CType.LONG || cType == CType.FLOAT || cType == CType.DOUBLE)) {
         throw new RuntimeException("Group function " + groupFunction + " not supported for non-numeric column: " + cProfile.getColName());
@@ -123,7 +126,7 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
 
     List<StackedColumn> result = new ArrayList<>();
 
-    boolean aggregateAsSingle = (groupFunction == GroupFunction.SUM || groupFunction == GroupFunction.AVG);
+    boolean aggregateAsSingle = !mapColumn && (groupFunction == GroupFunction.SUM || groupFunction == GroupFunction.AVG);
     double totalSum = 0.0;
     int totalCount = 0;
     boolean anyAccepted = false;
@@ -161,6 +164,11 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
           }
           case SUM:
           case AVG: {
+            if (mapColumn) {
+              processStackedMapAggregate(context, cProfile, targetSType, acceptedRows, blockId, timestamps,
+                                         result, compositeFilter, groupFunction);
+              break;
+            }
             try {
               double[] targetValues = storageManager.readDoubleValues(context, cProfile, targetSType);
               for (int i = acceptedRows.nextSetBit(0); i >= 0 && i < targetValues.length; i = acceptedRows.nextSetBit(i + 1)) {
@@ -232,6 +240,59 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
       }
     } catch (Exception e) {
       log.error("Failed to process stacked count for column '{}': {}", cProfile.getColName(), e.toString(), e);
+    }
+  }
+
+  private void processStackedMapAggregate(StorageContext context,
+                                          CProfile cProfile,
+                                          SType sType,
+                                          BitSet acceptedRows,
+                                          long blockId,
+                                          long[] timestamps,
+                                          List<StackedColumn> result,
+                                          CompositeFilter compositeFilter,
+                                          GroupFunction groupFunction) {
+    try {
+      String[] targetValues = storageManager.readStringValues(context, cProfile, sType);
+      Set<String> filterKeys = getFilterDataForProfile(cProfile, compositeFilter);
+
+      Map<String, Double> sums = new LinkedHashMap<>();
+      Map<String, Integer> counts = new LinkedHashMap<>();
+
+      for (int i = acceptedRows.nextSetBit(0); i >= 0 && i < targetValues.length; i = acceptedRows.nextSetBit(i + 1)) {
+        String value = targetValues[i] != null ? targetValues[i] : "";
+        Map<String, Number> parsedMap = parseStringToTypedMap(value, String::new, MapArrayUtil::parseNumber, "=");
+
+        for (Map.Entry<String, Number> mapEntry : parsedMap.entrySet()) {
+          if (filterKeys == null || filterKeys.contains(mapEntry.getKey())) {
+            sums.merge(mapEntry.getKey(), mapEntry.getValue().doubleValue(), Double::sum);
+            counts.merge(mapEntry.getKey(), 1, Integer::sum);
+          }
+        }
+      }
+
+      if (!sums.isEmpty()) {
+        long lastTimestamp = timestamps.length > 0 ? timestamps[timestamps.length - 1] : blockId;
+
+        if (groupFunction == GroupFunction.SUM) {
+          result.add(StackedColumn.builder()
+                         .key(blockId)
+                         .tail(lastTimestamp)
+                         .keySum(sums)
+                         .build());
+        } else {
+          Map<String, Double> averages = new LinkedHashMap<>();
+          sums.forEach((key, sum) -> averages.put(key, sum / counts.getOrDefault(key, 1)));
+
+          result.add(StackedColumn.builder()
+                         .key(blockId)
+                         .tail(lastTimestamp)
+                         .keyAvg(averages)
+                         .build());
+        }
+      }
+    } catch (Exception e) {
+      log.error("Failed to process stacked map aggregation for column '{}': {}", cProfile.getColName(), e.toString(), e);
     }
   }
 
@@ -810,11 +871,11 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
 
     for (Map.Entry<String, Double> entry : inputMap.entrySet()) {
       try {
-        Map<String, Long> parsedMap = parseStringToTypedMap(entry.getKey(), String::new, Long::parseLong, "=");
+        Map<String, Number> parsedMap = parseStringToTypedMap(entry.getKey(), String::new, MapArrayUtil::parseNumber, "=");
         if (parsedMap.isEmpty()) {
           outputMap.merge(Mapper.STRING_NULL, entry.getValue(), Double::sum);
         } else {
-          for (Map.Entry<String, Long> mapEntry : parsedMap.entrySet()) {
+          for (Map.Entry<String, Number> mapEntry : parsedMap.entrySet()) {
             String mapKey = mapEntry.getKey();
             if (filterKeys == null || filterKeys.contains(mapKey)) {
               double multiplier = mapEntry.getValue() != null ? mapEntry.getValue().doubleValue() : 1.0;
@@ -998,7 +1059,7 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
 
   private void processMapValueForDistinct(String value, Set<String> distinctSet, CProfile cProfile, CompositeFilter compositeFilter) {
     try {
-      Map<String, Long> parsedMap = parseStringToTypedMap(value, String::new, Long::parseLong, "=");
+      Map<String, Number> parsedMap = parseStringToTypedMap(value, String::new, MapArrayUtil::parseNumber, "=");
       Set<String> filterKeys = getFilterDataForProfile(cProfile, compositeFilter);
 
       for (String mapKey : parsedMap.keySet()) {
