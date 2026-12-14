@@ -10,6 +10,7 @@ import ru.dimension.db.model.PercentileFunction;
 import ru.dimension.db.model.filter.CompositeFilter;
 import ru.dimension.db.model.output.GanttColumnCount;
 import ru.dimension.db.model.output.GanttColumnSum;
+import ru.dimension.db.model.output.NumericBucketStat;
 import ru.dimension.db.model.output.StackedColumn;
 import ru.dimension.db.model.profile.CProfile;
 
@@ -31,6 +32,15 @@ public interface GroupByService {
                                  CompositeFilter compositeFilter,
                                  long begin,
                                  long end)
+      throws SqlColMetadataException;
+
+  List<NumericBucketStat> getNumericBucketStats(String tableName,
+                                                CProfile cProfile,
+                                                CompositeFilter compositeFilter,
+                                                long begin,
+                                                long end,
+                                                long bucketMs,
+                                                double[] percentiles)
       throws SqlColMetadataException;
 
   List<GanttColumnCount> getGanttCount(String tableName,

@@ -1,6 +1,7 @@
 package ru.dimension.db.util;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -20,6 +21,33 @@ public final class PercentileUtil {
 
     int index = (int) Math.ceil(p * sorted.size()) - 1;
     return sorted.get(Math.max(0, index));
+  }
+
+  public static double nearestRankSorted(double[] sorted, int n, double p) {
+    if (sorted == null || n <= 0) {
+      return Double.NaN;
+    }
+
+    int index = (int) Math.ceil(p * n) - 1;
+    return sorted[Math.min(n - 1, Math.max(0, index))];
+  }
+
+  public static double[] computeAll(double[] values, int n, double[] ps) {
+    double[] result = new double[ps.length];
+
+    if (values == null || n <= 0) {
+      Arrays.fill(result, Double.NaN);
+      return result;
+    }
+
+    double[] sorted = Arrays.copyOf(values, n);
+    Arrays.sort(sorted);
+
+    for (int i = 0; i < ps.length; i++) {
+      result[i] = nearestRankSorted(sorted, n, ps[i]);
+    }
+
+    return result;
   }
 
   public static List<long[]> buildBuckets(long begin, long end, long bucketSize) {

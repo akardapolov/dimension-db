@@ -17,6 +17,7 @@ import ru.dimension.db.model.filter.CompositeFilter;
 import ru.dimension.db.model.output.BlockKeyTail;
 import ru.dimension.db.model.output.GanttColumnCount;
 import ru.dimension.db.model.output.GanttColumnSum;
+import ru.dimension.db.model.output.NumericBucketStat;
 import ru.dimension.db.model.output.StackedColumn;
 import ru.dimension.db.model.profile.CProfile;
 import ru.dimension.db.model.profile.SProfile;
@@ -175,6 +176,32 @@ public interface DStore {
                                  CompositeFilter compositeFilter,
                                  long begin,
                                  long end)
+      throws SqlColMetadataException, BeginEndWrongOrderException;
+
+  /**
+   * Get statistics of a numeric column per fixed-width time bucket in a single pass over blocks.
+   * Buckets are {@code [begin + i * bucketMs, min(begin + (i + 1) * bucketMs, end))}; empty buckets
+   * are returned with {@code count = 0} and NaN statistics. Percentiles use the nearest-rank method,
+   * and {@code percentiles[i]} matches the i-th requested ratio. BerkeleyDB tables only.
+   *
+   * @param tableName       - Table name
+   * @param cProfile        - Numeric column profile (not Map, Array or timestamp)
+   * @param compositeFilter - Composite filter with multiple conditions (AND/OR logic)
+   * @param begin           - start of range (inclusive)
+   * @param end             - end of range (exclusive)
+   * @param bucketMs        - bucket width in milliseconds, must be positive
+   * @param percentiles     - ratios in (0, 1], e.g. 0.5, 0.9, 0.95, 0.99
+   * @return {@literal List<NumericBucketStat>} - buckets in time order; empty list if begin == end
+   * @throws SqlColMetadataException
+   * @throws BeginEndWrongOrderException
+   */
+  List<NumericBucketStat> getNumericBucketStats(String tableName,
+                                                CProfile cProfile,
+                                                CompositeFilter compositeFilter,
+                                                long begin,
+                                                long end,
+                                                long bucketMs,
+                                                double[] percentiles)
       throws SqlColMetadataException, BeginEndWrongOrderException;
 
   /**

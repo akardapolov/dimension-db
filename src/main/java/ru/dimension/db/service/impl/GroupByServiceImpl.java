@@ -33,6 +33,7 @@ import ru.dimension.db.model.filter.CompositeFilter;
 import ru.dimension.db.model.filter.FilterCondition;
 import ru.dimension.db.model.output.GanttColumnCount;
 import ru.dimension.db.model.output.GanttColumnSum;
+import ru.dimension.db.model.output.NumericBucketStat;
 import ru.dimension.db.model.output.StackedColumn;
 import ru.dimension.db.model.profile.CProfile;
 import ru.dimension.db.model.profile.cstype.CType;
@@ -51,6 +52,7 @@ import ru.dimension.db.storage.bdb.entity.MetadataKey;
 import ru.dimension.db.storage.format.StorageContext;
 import ru.dimension.db.storage.format.StorageManager;
 import ru.dimension.db.util.MapArrayUtil;
+import ru.dimension.db.util.NumericBucketAggregator;
 import ru.dimension.db.util.PercentileUtil;
 
 @Log4j2
@@ -344,6 +346,100 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
     }
     return computeNumericPercentile(tableId, tsProfile, cProfile,
                                     percentileFunction, compositeFilter, begin, end);
+  }
+
+  @Override
+  public List<NumericBucketStat> getNumericBucketStats(String tableName,
+                                                       CProfile cProfile,
+                                                       CompositeFilter compositeFilter,
+                                                       long begin,
+                                                       long end,
+                                                       long bucketMs,
+                                                       double[] percentiles) throws SqlColMetadataException {
+    if (cProfile.getCsType().isTimeStamp()) {
+      throw new SqlColMetadataException("Not supported for timestamp column..");
+    }
+
+    DataType dType = cProfile.getCsType().getDType();
+    if (DataType.MAP.equals(dType) || DataType.ARRAY.equals(dType)) {
+      throw new SqlColMetadataException("Not supported for Map/Array column: " + cProfile.getColName());
+    }
+
+    CType cType = cProfile.getCsType().getCType();
+    if (!(cType == CType.INT || cType == CType.LONG || cType == CType.FLOAT || cType == CType.DOUBLE)) {
+      throw new SqlColMetadataException("Not supported for non-numeric column: " + cProfile.getColName());
+    }
+
+    if (!BType.BERKLEYDB.equals(metaModelApi.getBackendType(tableName))) {
+      throw new UnsupportedOperationException("getNumericBucketStats is supported for BerkeleyDB only");
+    }
+
+    CProfile tsProfile = metaModelApi.getTimestampCProfile(tableName);
+    if (tsProfile == null || !tsProfile.getCsType().isTimeStamp()) {
+      throw new SqlColMetadataException("Timestamp column not defined..");
+    }
+
+    if (begin == end) {
+      return Collections.emptyList();
+    }
+
+    NumericBucketAggregator aggregator = new NumericBucketAggregator(begin, end, bucketMs, percentiles);
+
+    byte tableId = metaModelApi.getTableId(tableName);
+    int tsColId = tsProfile.getColId();
+
+    long previousBlockId = rawDAO.getPreviousBlockId(tableId, begin);
+    Map.Entry<MetadataKey, MetadataKey> keyEntry = getMetadataKeyPair(tableId, begin, end, previousBlockId);
+
+    try (EntityCursor<Metadata> cursor = rawDAO.getMetadataEntityCursor(keyEntry.getKey(), keyEntry.getValue())) {
+      Metadata columnKey;
+
+      while ((columnKey = cursor.next()) != null) {
+        long blockId = columnKey.getMetadataKey().getBlockId();
+        long[] timestamps = rawDAO.getRawLong(tableId, blockId, tsColId);
+
+        if (timestamps.length == 0) {
+          continue;
+        }
+
+        StorageContext context = StorageContext.builder()
+            .tableId(tableId)
+            .blockId(blockId)
+            .timestamps(timestamps)
+            .rawDAO(rawDAO)
+            .enumDAO(enumDAO)
+            .histogramDAO(histogramDAO)
+            .converter(converter)
+            .build();
+
+        SType sType = getSType(cProfile.getColId(), columnKey);
+
+        Map<FilterCondition, String[]> filterCache = buildFilterCacheWithFormats(compositeFilter, context, columnKey);
+        BitSet accepted = acceptedRows(timestamps, begin, end, compositeFilter, filterCache);
+        if (accepted.isEmpty()) {
+          continue;
+        }
+
+        double[] values;
+        try {
+          values = storageManager.readDoubleValues(context, cProfile, sType);
+        } catch (Exception e) {
+          throw new RuntimeException("Failed to read numeric values for '" + cProfile.getColName()
+                                         + "' in block " + blockId + " using SType " + sType, e);
+        }
+
+        if (values.length != timestamps.length) {
+          log.warn("Length mismatch in block {}: values={}, timestamps={}", blockId, values.length, timestamps.length);
+        }
+
+        int limit = Math.min(values.length, timestamps.length);
+        for (int i = accepted.nextSetBit(0); i >= 0 && i < limit; i = accepted.nextSetBit(i + 1)) {
+          aggregator.accept(timestamps[i], values[i]);
+        }
+      }
+    }
+
+    return aggregator.finish();
   }
 
   private List<StackedColumn> computeNumericPercentile(byte tableId,
