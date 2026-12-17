@@ -228,6 +228,7 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
 
       for (int i = acceptedRows.nextSetBit(0); i >= 0 && i < targetValues.length; i = acceptedRows.nextSetBit(i + 1)) {
         String value = targetValues[i] != null ? targetValues[i] : "";
+        value = formatFloatingPoint(value, cProfile.getCsType().getCType());
         processValueByDataType(value, valueCounts, cProfile, compositeFilter);
       }
 
@@ -769,10 +770,12 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
       String v1 = firstCoded
           ? firstCodeToString.computeIfAbsent(firstInt[i], k -> context.getConverter().convertIntToRaw(k, firstGrpBy))
           : safe(firstStr[i]);
+      v1 = formatFloatingPoint(v1, firstGrpBy.getCsType().getCType());
 
       String v2 = secondCoded
           ? secondCodeToString.computeIfAbsent(secondInt[i], k -> context.getConverter().convertIntToRaw(k, secondGrpBy))
           : safe(secondStr[i]);
+      v2 = formatFloatingPoint(v2, secondGrpBy.getCsType().getCType());
 
       setMapValue(resultMap, v1, v2, 1);
     }
@@ -936,6 +939,7 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
           String groupKey = firstCoded
               ? firstCodeToString.computeIfAbsent(firstInt[i], k -> converter.convertIntToRaw(k, firstGrpBy))
               : safe(firstStr[i]);
+          groupKey = formatFloatingPoint(groupKey, firstGrpBy.getCsType().getCType());
 
           resultMap.merge(groupKey, secondValues[i], Double::sum);
         }
