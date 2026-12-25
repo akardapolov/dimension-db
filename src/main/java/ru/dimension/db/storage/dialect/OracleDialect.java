@@ -32,13 +32,11 @@ public class OracleDialect implements DatabaseDialect {
     String colName = cProfile.getColName();
 
     if (GroupFunction.COUNT.equals(groupFunction)) {
-      return
-          "SELECT " + colName + ", " +
-              " SUM(CASE WHEN " + colName + " IS NULL OR " + colName + " = '' THEN 1 ELSE 1 END) AS value ";
+      return "SELECT '" + colName + "', COUNT(*) AS value ";
     } else if (GroupFunction.SUM.equals(groupFunction)) {
-      return "SELECT " + colName + ", SUM(" + colName + ") ";
+      return "SELECT '" + colName + "', SUM(" + colName + ") ";
     } else if (GroupFunction.AVG.equals(groupFunction)) {
-      return "SELECT " + colName + ", AVG(" + colName + ") ";
+      return "SELECT '" + colName + "', AVG(" + colName + ") ";
     } else {
       throw new RuntimeException("Not supported");
     }
@@ -107,12 +105,12 @@ public class OracleDialect implements DatabaseDialect {
                           long unixTimestamp) throws SQLException {
     DataType dataType = tsCProfile.getCsType().getDType();
 
-    if (DataType.DATE.equals(dataType)) {
-      ps.setDate(parameterIndex, new java.sql.Date(unixTimestamp));
-    } else if (DataType.DATETIME.equals(dataType)) {
-      ps.setDate(parameterIndex, new java.sql.Date(unixTimestamp));
+    if (DataType.DATE.equals(dataType) || DataType.DATETIME.equals(dataType)) {
+      ps.setTimestamp(parameterIndex, new Timestamp(unixTimestamp));
     } else if (DataType.TIMESTAMP.equals(dataType)
         || DataType.TIMESTAMPTZ.equals(dataType)) {
+      ps.setTimestamp(parameterIndex, new Timestamp(unixTimestamp));
+    } else if (DataType.DATETIME2.equals(dataType) || DataType.SMALLDATETIME.equals(dataType)) {
       ps.setTimestamp(parameterIndex, new Timestamp(unixTimestamp));
     } else {
       throw new RuntimeException("Not supported datatype for time-series column: " + tsCProfile.getColName());
@@ -132,12 +130,16 @@ public class OracleDialect implements DatabaseDialect {
       List<String> conditions = new ArrayList<>();
       for (FilterCondition condition : compositeFilter.getConditions()) {
         String conditionStr = buildCondition(condition);
-        conditions.add(conditionStr);
+        if (!conditionStr.isEmpty()) {
+          conditions.add(conditionStr);
+        }
       }
 
-      String joinOperator = compositeFilter.getOperator() == LogicalOperator.AND ? " AND " : " OR ";
-      whereClause.append(String.join(joinOperator, conditions))
-          .append(")");
+      if (!conditions.isEmpty()) {
+        String joinOperator = compositeFilter.getOperator() == LogicalOperator.AND ? " AND " : " OR ";
+        whereClause.append(String.join(joinOperator, conditions))
+            .append(")");
+      }
     }
 
     return whereClause.toString();

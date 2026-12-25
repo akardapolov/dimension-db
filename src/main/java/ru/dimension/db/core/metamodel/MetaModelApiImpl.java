@@ -60,7 +60,8 @@ public class MetaModelApiImpl implements MetaModelApi {
         .filter(cp -> cp.getCsType().isTimeStamp())
         .findAny();
 
-    return tsCProfile.orElse(null);
+    return tsCProfile.orElseThrow(() ->
+        new RuntimeException("Table has no timestamp column: " + tableName));
   }
 
   @Override
@@ -83,16 +84,24 @@ public class MetaModelApiImpl implements MetaModelApi {
 
   @Override
   public IType getIndexType(String tableName) {
-    return metaModel.getMetadata().get(tableName).getIndexType();
+    return findTableMetadata(tableName).getIndexType();
   }
 
   @Override
   public AType getAnalyzeType(String tableName) {
-    return metaModel.getMetadata().get(tableName).getAnalyzeType();
+    return findTableMetadata(tableName).getAnalyzeType();
   }
 
   @Override
   public Boolean getTableCompression(String tableName) {
-    return metaModel.getMetadata().get(tableName).getCompression();
+    return findTableMetadata(tableName).getCompression();
+  }
+
+  private TableMetadata findTableMetadata(String tableName) {
+    TableMetadata tableMetadata = metaModel.getMetadata().get(tableName);
+    if (tableMetadata == null) {
+      throw new RuntimeException("Table not found: " + tableName);
+    }
+    return tableMetadata;
   }
 }

@@ -7,6 +7,7 @@ import com.sleepycat.persist.EntityCursor;
 import java.text.Collator;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
 import java.util.Comparator;
@@ -172,6 +173,9 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
             try {
               double[] targetValues = storageManager.readDoubleValues(context, cProfile, targetSType);
               for (int i = acceptedRows.nextSetBit(0); i >= 0 && i < targetValues.length; i = acceptedRows.nextSetBit(i + 1)) {
+                if (Double.isNaN(targetValues[i])) {
+                  continue; // NULL positions preserved as NaN
+                }
                 totalSum += targetValues[i];
                 totalCount++;
               }
@@ -239,7 +243,8 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
         result.add(column);
       }
     } catch (Exception e) {
-      log.error("Failed to process stacked count for column '{}': {}", cProfile.getColName(), e.toString(), e);
+      throw new RuntimeException("Failed to process stacked count for column "
+          + cProfile.getColName(), e);
     }
   }
 
@@ -292,7 +297,8 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
         }
       }
     } catch (Exception e) {
-      log.error("Failed to process stacked map aggregation for column '{}': {}", cProfile.getColName(), e.toString(), e);
+      throw new RuntimeException("Failed to process stacked map aggregation for column "
+          + cProfile.getColName(), e);
     }
   }
 
@@ -386,6 +392,9 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
         try {
           double[] values = storageManager.readDoubleValues(context, cProfile, sType);
           for (int i = accepted.nextSetBit(0); i >= 0 && i < values.length; i = accepted.nextSetBit(i + 1)) {
+            if (Double.isNaN(values[i])) {
+              continue; // NULL positions preserved as NaN
+            }
             allValues.add(values[i]);
           }
         } catch (Exception e) {
@@ -430,37 +439,75 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
 
     List<long[]> buckets = PercentileUtil.buildBuckets(begin, end, bucketSize);
 
-    Map<String, List<Double>> groupValues = new LinkedHashMap<>();
-    int nonEmptyBuckets = 0;
+    record BlockData(long[] timestamps, String[] values) {}
+    List<BlockData> blocks = new ArrayList<>();
 
-    for (int b = 0; b < buckets.size(); b++) {
-      long[] bucket = buckets.get(b);
-      boolean isLast = (b == buckets.size() - 1);
-      long effectiveBucketEnd = isLast ? bucket[1] : bucket[1] - 1;
+    long previousBlockId = begin > 0 ? rawDAO.getPreviousBlockId(tableId, begin - 1) : 0;
+    Map.Entry<MetadataKey, MetadataKey> keyEntry = getMetadataKeyPair(tableId, begin, end, previousBlockId);
 
-      Map<String, Integer> bucketCounts = countInRange(tableId, tsProfile, cProfile,
-                                                       compositeFilter, bucket[0], effectiveBucketEnd);
+    try (EntityCursor<Metadata> cursor = rawDAO.getMetadataEntityCursor(keyEntry.getKey(), keyEntry.getValue())) {
+      Metadata columnKey;
+      while ((columnKey = cursor.next()) != null) {
+        long blockId = columnKey.getMetadataKey().getBlockId();
+        long[] timestamps = rawDAO.getRawLong(tableId, blockId, tsProfile.getColId());
 
-      if (bucketCounts.isEmpty()) {
-        continue;
+        StorageContext context = StorageContext.builder()
+            .tableId(tableId)
+            .blockId(blockId)
+            .timestamps(timestamps)
+            .rawDAO(rawDAO)
+            .enumDAO(enumDAO)
+            .histogramDAO(histogramDAO)
+            .converter(converter)
+            .build();
+
+        SType sType = getSType(cProfile.getColId(), columnKey);
+        String[] values = storageManager.readStringValues(context, cProfile, sType);
+        blocks.add(new BlockData(timestamps, values));
       }
-
-      nonEmptyBuckets++;
-      for (Map.Entry<String, Integer> entry : bucketCounts.entrySet()) {
-        groupValues
-            .computeIfAbsent(entry.getKey(), k -> new ArrayList<>())
-            .add(entry.getValue().doubleValue());
-      }
+    } catch (Exception e) {
+      throw new RuntimeException("Failed to read blocks for percentile on column "
+          + cProfile.getColName(), e);
     }
 
+    // Collect counts per bucket, keeping zero buckets for keys seen elsewhere
+    List<Map<String, Integer>> perBucket = new ArrayList<>();
+    Set<String> allKeys = new LinkedHashSet<>();
+
+    for (long[] bucket : buckets) {
+      Map<String, Integer> bucketCounts = new LinkedHashMap<>();
+
+      for (BlockData block : blocks) {
+        Map<String, Integer> blockCounts = countValuesInRange(
+            block.timestamps(), block.values(), cProfile, compositeFilter, bucket[0], bucket[1]);
+        blockCounts.forEach((k, v) -> bucketCounts.merge(k, v, Integer::sum));
+      }
+
+      allKeys.addAll(bucketCounts.keySet());
+      perBucket.add(bucketCounts);
+    }
+
+    long nonEmptyBuckets = perBucket.stream().filter(m -> !m.isEmpty()).count();
+
     if (nonEmptyBuckets < MIN_BUCKETS_FOR_PERCENTILE) {
-      log.warn("Not enough data buckets ({}) for percentile calculation on column '{}', falling back to regular COUNT",
+      log.warn("Not enough data buckets ({}) for percentile calculation on column '{}', falling back to percentile over the whole range",
                nonEmptyBuckets, cProfile.getColName());
-      try {
-        return getStacked(tableName, cProfile, GroupFunction.COUNT, compositeFilter, begin, end);
-      } catch (SqlColMetadataException e) {
-        log.error("Fallback COUNT failed: ", e);
-        return Collections.emptyList();
+      Map<String, Double> fallback = new LinkedHashMap<>();
+      allKeys.forEach(k -> fallback.put(k, 0.0));
+      for (Map<String, Integer> bucketCounts : perBucket) {
+        bucketCounts.forEach((k, v) -> fallback.merge(k, v.doubleValue(), Double::sum));
+      }
+      Map<String, Double> keyPercentile = new LinkedHashMap<>();
+      fallback.forEach((k, total) -> keyPercentile.put(k,
+          PercentileUtil.compute(List.of(total), percentileFunction.getValue())));
+      return List.of(StackedColumn.builder().key(begin).tail(end).keyPercentile(keyPercentile).build());
+    }
+
+    Map<String, List<Double>> groupValues = new LinkedHashMap<>();
+    allKeys.forEach(k -> groupValues.put(k, new ArrayList<>()));
+    for (Map<String, Integer> bucketCounts : perBucket) {
+      for (String key : allKeys) {
+        groupValues.get(key).add(bucketCounts.getOrDefault(key, 0).doubleValue());
       }
     }
 
@@ -477,6 +524,59 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
         .build();
 
     return List.of(column);
+  }
+
+  /** Counts accepted values in [rangeBegin, rangeEnd] from already-loaded arrays. */
+  private Map<String, Integer> countValuesInRange(long[] timestamps,
+                                                  String[] values,
+                                                  CProfile cProfile,
+                                                  CompositeFilter compositeFilter,
+                                                  long rangeBegin,
+                                                  long rangeEnd) {
+    Map<String, Integer> counts = new LinkedHashMap<>();
+    for (int i = 0; i < timestamps.length && i < values.length; i++) {
+      long ts = timestamps[i];
+      if (ts < rangeBegin || ts > rangeEnd) {
+        continue;
+      }
+      if (compositeFilter != null && !compositeFilter.getConditions().isEmpty()) {
+        boolean accepted = true;
+        for (FilterCondition c : compositeFilter.getConditions()) {
+          if (!valueMatchesCondition(values[i], c)) {
+            accepted = false;
+            break;
+          }
+        }
+        if (!accepted) {
+          continue;
+        }
+      }
+      String value = values[i] != null ? values[i] : "";
+      DataType dataType = cProfile.getCsType().getDType();
+      if (DataType.MAP.equals(dataType) || DataType.ARRAY.equals(dataType)) {
+        // Keys/elements are counted individually
+        Set<String> keys = new LinkedHashSet<>();
+        try {
+          if (DataType.MAP.equals(dataType)) {
+            parseStringToTypedMap(value, String::new, MapArrayUtil::parseNumber, "=")
+                .keySet().forEach(keys::add);
+          } else {
+            Arrays.stream(parseStringToTypedArray(value, ","))
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .forEach(keys::add);
+          }
+        } catch (Exception e) {
+          keys.add(value);
+        }
+        for (String key : keys) {
+          counts.merge(key, 1, Integer::sum);
+        }
+      } else {
+        counts.merge(value, 1, Integer::sum);
+      }
+    }
+    return counts;
   }
 
   private Map<String, Integer> countInRange(byte tableId,
@@ -701,6 +801,14 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
     log.info("First column profile: {}", firstGrpBy);
     log.info("Second column profile: {}", secondGrpBy);
 
+    // P3: validate batch size and guard the inclusive-range overflow
+    if (batchSize <= 0) {
+      throw new IllegalArgumentException("batchSize must be positive: " + batchSize);
+    }
+    if (end - begin + 1 < 0) { // overflow of the inclusive range
+      throw new IllegalArgumentException("Range too large: begin=" + begin + ", end=" + end);
+    }
+
     List<Map.Entry<Long, Long>> ranges = new ArrayList<>();
     long totalRange = end - begin + 1;
     long batchTimestampSize = totalRange / batchSize;
@@ -721,6 +829,10 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
         pool.execute(task);
       }
 
+      for (GanttTask task : tasks) {
+        task.join();
+      }
+
       pool.shutdown();
       try {
         if (!pool.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS)) {
@@ -735,7 +847,6 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
 
     return mergeGanttColumnsByKey(tasks);
   }
-
 
   @Override
   public List<GanttColumnSum> getGanttSum(String tableName,
@@ -841,7 +952,9 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
               ? firstCodeToString.computeIfAbsent(firstInt[i], k -> converter.convertIntToRaw(k, firstGrpBy))
               : safe(firstStr[i]);
 
-          resultMap.merge(groupKey, secondValues[i], Double::sum);
+          if (!Double.isNaN(secondValues[i])) {
+            resultMap.merge(groupKey, secondValues[i], Double::sum);
+          }
         }
       }
     } catch (Exception e) {
@@ -924,20 +1037,6 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
     }
   }
 
-  private Map<FilterCondition, String[]> buildFilterCache(CompositeFilter filter,
-                                                          byte tableId,
-                                                          long blockId,
-                                                          long[] timestamps) {
-    Map<FilterCondition, String[]> cache = new HashMap<>();
-    if (filter == null) return cache;
-    for (FilterCondition c : filter.getConditions()) {
-      String[] arr = getStringArrayValues(rawDAO, enumDAO, histogramDAO, converter,
-                                          tableId, c.getCProfile(), blockId, timestamps);
-      cache.put(c, arr);
-    }
-    return cache;
-  }
-
   @Override
   public List<String> getDistinct(String tableName,
                                   CProfile cProfile,
@@ -1006,7 +1105,6 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
         for (int i = accepted.nextSetBit(0); i >= 0; i = accepted.nextSetBit(i + 1)) {
           if (i >= values.length) break;
           String v = values[i];
-          v = formatFloatingPoint(v, cProfile.getCsType().getCType());
 
           if (DataType.MAP.equals(dataType)) {
             processMapValueForDistinct(v, distinctSet, cProfile, compositeFilter);
@@ -1018,15 +1116,18 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
         }
       }
     } catch (Exception e) {
-      log.error("Error processing distinct data with composite filter (refactored)", e);
+      throw new RuntimeException("Failed to compute distinct values for column "
+          + cProfile.getColName(), e);
     }
 
     List<String> resultList = new ArrayList<>(distinctSet);
 
-    if (cProfile.getCsType().getCType() == CType.FLOAT ||
-        cProfile.getCsType().getCType() == CType.DOUBLE) {
+    CType cType = cProfile.getCsType().getCType();
+    if (cType == CType.FLOAT || cType == CType.DOUBLE) {
       resultList.sort(Comparator.comparingDouble(Double::parseDouble));
-    } else if (cProfile.getCsType().getCType() == CType.STRING) {
+    } else if (cType == CType.INT || cType == CType.LONG) {
+      resultList.sort(Comparator.comparingLong(GroupByServiceImpl::parseLongSafe));
+    } else if (cType == CType.STRING) {
       resultList.sort(Collator.getInstance());
     } else {
       Collections.sort(resultList);
@@ -1106,11 +1207,25 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
     }
   }
 
+  /** Numeric sort helper that never throws on non-numeric values. */
+  private static long parseLongSafe(String value) {
+    try {
+      return Long.parseLong(value.trim());
+    } catch (NumberFormatException e) {
+      try {
+        return (long) Double.parseDouble(value.trim());
+      } catch (NumberFormatException e2) {
+        return Long.MIN_VALUE;
+      }
+    }
+  }
+
   private int computeRegularLimit(long begin, long end) {
-    if (end == Long.MAX_VALUE || end - begin > DEFAULT_REGULAR_LIMIT) {
+    if (end == Long.MAX_VALUE || end - begin + 1 > DEFAULT_REGULAR_LIMIT) {
       return DEFAULT_REGULAR_LIMIT;
     }
-    return (int) (end - begin);
+    // P3: inclusive range counts end - begin + 1 rows
+    return (int) (end - begin + 1);
   }
 
   public static List<GanttColumnCount> mergeGanttColumnsByKey(List<GanttTask> tasks) {

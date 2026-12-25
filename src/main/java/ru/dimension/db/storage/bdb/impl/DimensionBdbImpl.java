@@ -2,6 +2,7 @@ package ru.dimension.db.storage.bdb.impl;
 
 import com.sleepycat.je.UniqueConstraintException;
 import com.sleepycat.persist.EntityStore;
+import com.sleepycat.persist.EntityCursor;
 import com.sleepycat.persist.PrimaryIndex;
 import com.sleepycat.persist.SecondaryIndex;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -34,9 +35,16 @@ public class DimensionBdbImpl implements DimensionDAO {
     this.primaryIndexString = store.getPrimaryIndex(Integer.class, DIntString.class);
     this.secondaryIndexString = store.getSecondaryIndex(primaryIndexString, String.class, "value");
 
-    this.longIdCounter = new AtomicInteger((int) (primaryIndexLong.count() + 1));
-    this.doubleIdCounter = new AtomicInteger((int) (primaryIndexDouble.count() + 1));
-    this.stringIdCounter = new AtomicInteger((int) (primaryIndexString.count() + 1));
+    this.longIdCounter = new AtomicInteger(getMaxKey(primaryIndexLong));
+    this.doubleIdCounter = new AtomicInteger(getMaxKey(primaryIndexDouble));
+    this.stringIdCounter = new AtomicInteger(getMaxKey(primaryIndexString));
+  }
+
+  private static int getMaxKey(PrimaryIndex<Integer, ?> primaryIndex) {
+    try (EntityCursor<Integer> keys = primaryIndex.keys()) {
+      Integer last = keys.last();
+      return last != null ? last : 0;
+    }
   }
 
   @Override
@@ -48,13 +56,17 @@ public class DimensionBdbImpl implements DimensionDAO {
     }
 
     // Second try: Attempt insertion with new ID
-    int newId = doubleIdCounter.incrementAndGet();
-    try {
-      primaryIndexDouble.putNoReturn(new DIntDouble(newId, value));
-      return newId;
-    } catch (UniqueConstraintException e) {
-      // Collision: Value added concurrently
-      return secondaryIndexDouble.get(value).getParam();
+    while (true) {
+      int newId = doubleIdCounter.incrementAndGet();
+      try {
+        if (primaryIndexDouble.putNoOverwrite(new DIntDouble(newId, value))) {
+          return newId;
+        }
+      } catch (UniqueConstraintException e) {
+        // Collision: Value added concurrently
+        return secondaryIndexDouble.get(value).getParam();
+      }
+      // Occupied id: skip it and try the next one
     }
   }
 
@@ -67,13 +79,15 @@ public class DimensionBdbImpl implements DimensionDAO {
     }
 
     // Second try: Attempt insertion with new ID
-    int newId = stringIdCounter.incrementAndGet();
-    try {
-      primaryIndexString.putNoReturn(new DIntString(newId, value));
-      return newId;
-    } catch (UniqueConstraintException e) {
-      // Collision: Value added concurrently
-      return secondaryIndexString.get(value).getParam();
+    while (true) {
+      int newId = stringIdCounter.incrementAndGet();
+      try {
+        if (primaryIndexString.putNoOverwrite(new DIntString(newId, value))) {
+          return newId;
+        }
+      } catch (UniqueConstraintException e) {
+        return secondaryIndexString.get(value).getParam();
+      }
     }
   }
 
@@ -86,28 +100,42 @@ public class DimensionBdbImpl implements DimensionDAO {
     }
 
     // Second try: Attempt insertion with new ID
-    int newId = longIdCounter.incrementAndGet();
-    try {
-      primaryIndexLong.putNoReturn(new DIntLong(newId, value));
-      return newId;
-    } catch (UniqueConstraintException e) {
-      // Collision: Value added concurrently
-      return secondaryIndexLong.get(value).getParam();
+    while (true) {
+      int newId = longIdCounter.incrementAndGet();
+      try {
+        if (primaryIndexLong.putNoOverwrite(new DIntLong(newId, value))) {
+          return newId;
+        }
+      } catch (UniqueConstraintException e) {
+        return secondaryIndexLong.get(value).getParam();
+      }
     }
   }
 
   @Override
   public String getStringById(int key) {
-    return this.primaryIndexString.get(key).getValue();
+    DIntString entity = this.primaryIndexString.get(key);
+    if (entity == null) {
+      throw new IllegalStateException("No string dictionary entry for id=" + key);
+    }
+    return entity.getValue();
   }
 
   @Override
   public double getDoubleById(int key) {
-    return this.primaryIndexDouble.get(key).getValue();
+    DIntDouble entity = this.primaryIndexDouble.get(key);
+    if (entity == null) {
+      throw new IllegalStateException("No double dictionary entry for id=" + key);
+    }
+    return entity.getValue();
   }
 
   @Override
   public long getLongById(int key) {
-    return this.primaryIndexLong.get(key).getValue();
+    DIntLong entity = this.primaryIndexLong.get(key);
+    if (entity == null) {
+      throw new IllegalStateException("No long dictionary entry for id=" + key);
+    }
+    return entity.getValue();
   }
 }

@@ -1,5 +1,6 @@
 package ru.dimension.db.storage.format.read;
 
+import java.util.Arrays;
 import ru.dimension.db.metadata.DataType;
 import ru.dimension.db.model.profile.CProfile;
 import ru.dimension.db.model.profile.cstype.CType;
@@ -45,6 +46,9 @@ public class RawStorageReader implements StorageReader {
                                           CProfile cProfile) {
     int colId = cProfile.getColId();
     CType cType = Mapper.isCType(cProfile);
+    if (cType == CType.DOUBLE && cProfile.getCsType().getCType() == CType.FLOAT) {
+      cType = CType.FLOAT;
+    }
     switch (cType) {
       case INT -> {
         int[] intVals = rawDAO.getRawInt(tableId, blockId, colId);
@@ -61,7 +65,7 @@ public class RawStorageReader implements StorageReader {
           if (longVals[i] == Mapper.LONG_NULL) {
             resL[i] = "";
           } else if (isDateTimeType(cProfile.getCsType().getDType())) {
-            resL[i] = getDateForLongShorted(Math.toIntExact(longVals[i] / 1000));
+            resL[i] = getDateForLongShorted(longVals[i]);
           } else {
             resL[i] = String.valueOf(longVals[i]);
           }
@@ -93,7 +97,8 @@ public class RawStorageReader implements StorageReader {
         return strVals;
       }
       default -> {
-        return new String[0];
+        throw new IllegalArgumentException(
+            "Unsupported CType for RAW read: " + Mapper.isCType(cProfile) + " (" + cProfile.getColDbTypeName() + ")");
       }
     }
   }
@@ -104,50 +109,60 @@ public class RawStorageReader implements StorageReader {
                                              CProfile cProfile) {
     int colId = cProfile.getColId();
     CType cType = Mapper.isCType(cProfile);
+    if (cType == CType.DOUBLE && cProfile.getCsType().getCType() == CType.FLOAT) {
+      cType = CType.FLOAT;
+    }
     switch (cType) {
       case INT -> {
         int[] vals = rawDAO.getRawInt(tableId, blockId, colId);
         double[] res = new double[vals.length];
-        for (int i = 0; i < vals.length; i++)
-          res[i] = (vals[i] == Mapper.INT_NULL) ? 0 : vals[i];
+        for (int i = 0; i < vals.length; i++) {
+          res[i] = (vals[i] == Mapper.INT_NULL) ? Double.NaN : vals[i];
+        }
         return res;
       }
       case LONG -> {
         long[] vals = rawDAO.getRawLong(tableId, blockId, colId);
         double[] res = new double[vals.length];
-        for (int i = 0; i < vals.length; i++)
-          res[i] = (vals[i] == Mapper.LONG_NULL) ? 0 : vals[i];
+        for (int i = 0; i < vals.length; i++) {
+          res[i] = (vals[i] == Mapper.LONG_NULL) ? Double.NaN : vals[i];
+        }
         return res;
       }
       case FLOAT -> {
         float[] vals = rawDAO.getRawFloat(tableId, blockId, colId);
         double[] res = new double[vals.length];
-        for (int i = 0; i < vals.length; i++)
-          res[i] = (vals[i] == Mapper.FLOAT_NULL) ? 0 : vals[i];
+        for (int i = 0; i < vals.length; i++) {
+          res[i] = (vals[i] == Mapper.FLOAT_NULL) ? Double.NaN : vals[i];
+        }
         return res;
       }
       case DOUBLE -> {
         double[] vals = rawDAO.getRawDouble(tableId, blockId, colId);
         double[] res = new double[vals.length];
-        for (int i = 0; i < vals.length; i++)
-          res[i] = (vals[i] == Mapper.DOUBLE_NULL) ? 0 : vals[i];
+        for (int i = 0; i < vals.length; i++) {
+          res[i] = (vals[i] == Mapper.DOUBLE_NULL) ? Double.NaN : vals[i];
+        }
         return res;
       }
       default -> {
-        return new double[0];
+        throw new IllegalArgumentException(
+            "Unsupported CType for RAW read: " + cType + " (" + cProfile.getColDbTypeName() + ")");
       }
     }
   }
 
   private boolean isDateTimeType(DataType type) {
-    return type == DataType.TIMESTAMP ||
+    return type == DataType.DATE ||
+           type == DataType.DATE32 ||
+           type == DataType.TIMESTAMP ||
            type == DataType.TIMESTAMPTZ ||
            type == DataType.DATETIME ||
            type == DataType.DATETIME2 ||
            type == DataType.SMALLDATETIME;
   }
 
-  private String getDateForLongShorted(int longDate) {
-    return DateHelper.format(longDate);
+  private String getDateForLongShorted(long epochMilli) {
+    return DateHelper.format(epochMilli);
   }
 }

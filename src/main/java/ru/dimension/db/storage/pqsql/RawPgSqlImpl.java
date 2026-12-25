@@ -41,7 +41,7 @@ public class RawPgSqlImpl extends QueryJdbcApi implements RawDAO {
     this.metaModelApi = metaModelApi;
 
     this.databaseDialect = new PgSqlDialect();
-    this.primaryIndex = new HashMap<>();
+    this.primaryIndex = new java.util.concurrent.ConcurrentHashMap<>();
   }
 
   @Override

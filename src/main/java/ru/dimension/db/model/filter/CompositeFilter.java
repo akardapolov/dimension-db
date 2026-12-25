@@ -70,9 +70,9 @@ public class CompositeFilter {
         return false;
       }
       case CONTAIN -> {
-        String lowerValue = filterValue.toLowerCase();
+        String lowerValue = filterValue.toLowerCase(java.util.Locale.ROOT);
         for (String filter : filterData) {
-          if (filter != null && lowerValue.contains(filter.toLowerCase())) {
+          if (filter != null && lowerValue.contains(filter.toLowerCase(java.util.Locale.ROOT))) {
             return true;
           }
         }

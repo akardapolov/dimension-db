@@ -283,40 +283,66 @@ public abstract class QueryJdbcApi {
     long bucketSize = resolved.getMillis();
     List<long[]> buckets = PercentileUtil.buildBuckets(begin, end, bucketSize);
 
-    Map<String, List<Double>> groupValues = new LinkedHashMap<>();
-    int nonEmptyBuckets = 0;
+    String keyCol = cProfile.getColName();
+    String tsCol = tsCProfile.getColName();
+    String query = "SELECT " + tsCol + ", " + keyCol + " FROM " + tableName + " "
+        + databaseDialect.getWhereClassWithCompositeFilter(tsCProfile, compositeFilter);
+    log.info("Query: {}", query);
 
-    for (int b = 0; b < buckets.size(); b++) {
-      long[] bucket = buckets.get(b);
-      boolean isLast = (b == buckets.size() - 1);
-      long effectiveBucketEnd = isLast ? bucket[1] : bucket[1] - 1;
-
-      List<StackedColumn> bucketResult = getStackedCommon(tableName, tsCProfile, cProfile,
-                                                          GroupFunction.COUNT, compositeFilter,
-                                                          bucket[0], effectiveBucketEnd,
-                                                          databaseDialect);
-
-      Map<String, Integer> bucketCounts = bucketResult.isEmpty()
-          ? Map.of()
-          : bucketResult.get(0).getKeyCount();
-
-      if (bucketCounts == null || bucketCounts.isEmpty()) {
-        continue;
-      }
-
-      nonEmptyBuckets++;
-      for (Map.Entry<String, Integer> entry : bucketCounts.entrySet()) {
-        groupValues
-            .computeIfAbsent(entry.getKey(), k -> new ArrayList<>())
-            .add(entry.getValue().doubleValue());
-      }
+    Map<String, Integer> totals = new LinkedHashMap<>();
+    List<Map<String, Integer>> perBucket = new ArrayList<>();
+    for (long[] ignored : buckets) {
+      perBucket.add(new LinkedHashMap<>());
     }
 
+    try (Connection conn = basicDataSource.getConnection();
+        PreparedStatement ps = conn.prepareStatement(query)) {
+      int paramIndex = 1;
+      databaseDialect.setDateTime(tsCProfile, ps, paramIndex++, begin);
+      databaseDialect.setDateTime(tsCProfile, ps, paramIndex++, end);
+
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          long ts = convertRawToLong(rs.getObject(1), tsCProfile);
+          Object rawKey = rs.getObject(2);
+          String key = rawKey == null ? "" : String.valueOf(rawKey);
+          totals.merge(key, 1, Integer::sum);
+
+          for (int b = 0; b < buckets.size(); b++) {
+            long[] bucket = buckets.get(b);
+            if (ts >= bucket[0] && ts <= bucket[1]) {
+              perBucket.get(b).merge(key, 1, Integer::sum);
+              break;
+            }
+          }
+        }
+      }
+    } catch (SQLException e) {
+      throw new RuntimeException("Error executing COUNT percentile fetch: " + e.getMessage(), e);
+    }
+
+    long nonEmptyBuckets = perBucket.stream().filter(m -> !m.isEmpty()).count();
+
     if (nonEmptyBuckets < PercentileUtil.MIN_BUCKETS_FOR_PERCENTILE) {
-      log.warn("Not enough data buckets ({}) for percentile calculation on column '{}', falling back to regular COUNT",
+      log.warn("Not enough data buckets ({}) for percentile on column '{}', fallback returns keyPercentile over the whole range",
                nonEmptyBuckets, cProfile.getColName());
-      return getStackedCommon(tableName, tsCProfile, cProfile,
-                              GroupFunction.COUNT, compositeFilter, begin, end, databaseDialect);
+      Map<String, Double> keyPercentile = new LinkedHashMap<>();
+      totals.forEach((k, v) -> keyPercentile.put(k,
+          PercentileUtil.compute(List.of(v.doubleValue()), percentileFunction.getValue())));
+      StackedColumn fallback = StackedColumn.builder()
+          .key(begin)
+          .tail(end)
+          .keyPercentile(keyPercentile)
+          .build();
+      return List.of(fallback);
+    }
+
+    Map<String, List<Double>> groupValues = new LinkedHashMap<>();
+    totals.keySet().forEach(k -> groupValues.put(k, new ArrayList<>()));
+    for (Map<String, Integer> bucketCounts : perBucket) {
+      for (String key : totals.keySet()) {
+        groupValues.get(key).add(bucketCounts.getOrDefault(key, 0).doubleValue());
+      }
     }
 
     Map<String, Double> keyPercentile = new LinkedHashMap<>();

@@ -119,7 +119,9 @@ public class ClickHouseDialect implements DatabaseDialect {
     DataType dataType = tsCProfile.getCsType().getDType();
     if (DataType.DATE.equals(dataType)) {
       ps.setDate(parameterIndex, new java.sql.Date(unixTimestamp));
-    } else if (DataType.DATETIME.equals(dataType)) {
+    } else if (DataType.DATETIME.equals(dataType)
+        || DataType.DATETIME2.equals(dataType)
+        || DataType.SMALLDATETIME.equals(dataType)) {
       ps.setLong(parameterIndex, unixTimestamp / 1000);
     } else if (DataType.TIMESTAMP.equals(dataType)
         || DataType.TIMESTAMPTZ.equals(dataType)) {
@@ -143,11 +145,15 @@ public class ClickHouseDialect implements DatabaseDialect {
       List<String> conditions = new ArrayList<>();
       for (FilterCondition condition : compositeFilter.getConditions()) {
         String conditionStr = buildCondition(condition);
-        conditions.add(conditionStr);
+        if (!conditionStr.isEmpty()) {
+          conditions.add(conditionStr);
+        }
       }
-      String joinOperator =
-          compositeFilter.getOperator() == LogicalOperator.AND ? " AND " : " OR ";
-      whereClause.append(String.join(joinOperator, conditions)).append(")");
+      if (!conditions.isEmpty()) {
+        String joinOperator =
+            compositeFilter.getOperator() == LogicalOperator.AND ? " AND " : " OR ";
+        whereClause.append(String.join(joinOperator, conditions)).append(")");
+      }
     }
 
     return whereClause.toString();
@@ -237,6 +243,7 @@ public class ClickHouseDialect implements DatabaseDialect {
     }
 
     StringBuilder filterClause = new StringBuilder();
+    boolean enumValueMissing = false;
     for (String filterValue : filterData) {
       String condition = "";
 
@@ -247,6 +254,7 @@ public class ClickHouseDialect implements DatabaseDialect {
           Integer enumValue = enumMap.get(
               formattedValue != null ? formattedValue.toLowerCase() : "");
           if (enumValue == null) {
+            enumValueMissing = true;
             continue;
           }
           formattedValue = String.valueOf(enumValue);
@@ -268,12 +276,19 @@ public class ClickHouseDialect implements DatabaseDialect {
           Map<String, Integer> enumMap = enumParser(cProfileFilter.getColDbTypeName());
           Integer enumValue = enumMap.get(formattedValue.toLowerCase());
           if (enumValue == null) {
+            enumValueMissing = true;
             continue;
           }
           formattedValue = String.valueOf(enumValue);
           operator = "=";
         } else if (compareFunction == CompareFunction.CONTAIN) {
-          formattedValue = "%" + formattedValue + "%";
+          condition = "LOWER(" + columnName + ") LIKE '%"
+              + formattedValue.toLowerCase().replace("\\", "\\\\").replace("'", "\\'") + "%'";
+          if (!filterClause.isEmpty()) {
+            filterClause.append(" OR ");
+          }
+          filterClause.append(condition);
+          continue;
         }
         condition = columnName + " " + operator + " '"
             + formattedValue.replace("\\", "\\\\").replace("'", "\\'") + "'";
@@ -284,6 +299,9 @@ public class ClickHouseDialect implements DatabaseDialect {
       filterClause.append(condition);
     }
 
-    return filterClause.isEmpty() ? "" : " AND (" + filterClause + ")";
+    if (filterClause.isEmpty()) {
+      return enumValueMissing ? " AND (1 = 0)" : "";
+    }
+    return " AND (" + filterClause + ")";
   }
 }

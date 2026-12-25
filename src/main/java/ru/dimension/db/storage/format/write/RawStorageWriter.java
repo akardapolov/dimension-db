@@ -8,6 +8,7 @@ import java.util.Map;
 import ru.dimension.db.model.profile.CProfile;
 import ru.dimension.db.model.profile.cstype.CType;
 import ru.dimension.db.model.profile.cstype.SType;
+import ru.dimension.db.service.mapping.Mapper;
 import ru.dimension.db.service.store.UStore;
 import ru.dimension.db.storage.format.StorageContext;
 import ru.dimension.db.storage.format.StorageWriter;
@@ -36,7 +37,10 @@ public class RawStorageWriter implements StorageWriter {
     long blockId = context.getBlockId();
     boolean compression = context.isCompressionEnabled();
 
-    CType cType = cProfile.getCsType().getCType();
+    CType cType = Mapper.isCType(cProfile);
+    if (cType == CType.DOUBLE && cProfile.getCsType().getCType() == CType.FLOAT) {
+      cType = CType.FLOAT;
+    }
 
     try {
       if (compression) {
@@ -78,7 +82,8 @@ public class RawStorageWriter implements StorageWriter {
           break;
         }
         default:
-          // No-op for unsupported types
+          throw new IllegalArgumentException(
+              "Unsupported CType for RAW write: " + cType + " (" + cProfile.getColDbTypeName() + ")");
       }
     } catch (Exception e) {
       throw new RuntimeException(
@@ -97,7 +102,7 @@ public class RawStorageWriter implements StorageWriter {
     int[] arr = new int[list.size()];
     for (int i = 0; i < list.size(); i++) {
       Object o = list.get(i);
-      arr[i] = (o == null) ? 0 : ((Number) o).intValue();
+      arr[i] = (o == null) ? Mapper.INT_NULL : ((Number) o).intValue();
     }
     return arr;
   }
@@ -106,7 +111,7 @@ public class RawStorageWriter implements StorageWriter {
     long[] arr = new long[list.size()];
     for (int i = 0; i < list.size(); i++) {
       Object o = list.get(i);
-      arr[i] = (o == null) ? 0L : ((Number) o).longValue();
+      arr[i] = (o == null) ? Mapper.LONG_NULL : ((Number) o).longValue();
     }
     return arr;
   }
@@ -115,7 +120,7 @@ public class RawStorageWriter implements StorageWriter {
     float[] arr = new float[list.size()];
     for (int i = 0; i < list.size(); i++) {
       Object o = list.get(i);
-      arr[i] = (o == null) ? 0f : ((Number) o).floatValue();
+      arr[i] = (o == null) ? Mapper.FLOAT_NULL : ((Number) o).floatValue();
     }
     return arr;
   }
@@ -124,7 +129,7 @@ public class RawStorageWriter implements StorageWriter {
     double[] arr = new double[list.size()];
     for (int i = 0; i < list.size(); i++) {
       Object o = list.get(i);
-      arr[i] = (o == null) ? 0d : ((Number) o).doubleValue();
+      arr[i] = (o == null) ? Mapper.DOUBLE_NULL : ((Number) o).doubleValue();
     }
     return arr;
   }
@@ -133,7 +138,7 @@ public class RawStorageWriter implements StorageWriter {
     String[] arr = new String[list.size()];
     for (int i = 0; i < list.size(); i++) {
       Object o = list.get(i);
-      arr[i] = (o == null) ? null : String.valueOf(o);
+      arr[i] = (o == null) ? Mapper.STRING_NULL : String.valueOf(o);
     }
     return arr;
   }

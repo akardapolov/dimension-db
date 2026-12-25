@@ -36,9 +36,28 @@ public class EnumBdbImpl extends QueryBdbApi implements EnumDAO {
     eColumn.setValues(values);
     eColumn.setDataByte(compression ? Snappy.compress(data) : data);
 
-    this.primaryIndexEnumColumn.put(eColumn);
+    EColumn existing = this.primaryIndexEnumColumn.get(columnKey);
+    if (existing != null) {
+      if (!enumColumnEquals(existing, eColumn)) {
+        throw new IllegalStateException(
+            "Enum block already exists with different data: tableId=" + tableId
+                + ", blockId=" + blockId + ", colId=" + colId);
+      }
+      return existing;
+    }
+
+    if (!this.primaryIndexEnumColumn.putNoOverwrite(eColumn)) {
+      throw new IllegalStateException(
+          "Enum block already exists: tableId=" + tableId + ", blockId=" + blockId + ", colId=" + colId);
+    }
 
     return eColumn;
+  }
+
+  private static boolean enumColumnEquals(EColumn a, EColumn b) {
+    return a.getCompressionType() == b.getCompressionType()
+        && java.util.Arrays.equals(a.getValues(), b.getValues())
+        && java.util.Arrays.equals(a.getDataByte(), b.getDataByte());
   }
 
   @Override
@@ -49,7 +68,8 @@ public class EnumBdbImpl extends QueryBdbApi implements EnumDAO {
         this.primaryIndexEnumColumn.get(ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build());
 
     if (eColumn == null) {
-      log.info("No data found for t::b::c -> " + tableId + "::" + blockId + "::" + colId);
+      throw new IllegalStateException(
+          "No enum block found for t::b::c -> " + tableId + "::" + blockId + "::" + colId);
     }
 
     if (isNotBlockCompressed(eColumn)) {
@@ -60,8 +80,8 @@ public class EnumBdbImpl extends QueryBdbApi implements EnumDAO {
     try {
       unCompressed = Snappy.uncompress(eColumn.getDataByte());
     } catch (IOException e) {
-      log.catching(e);
-      throw new RuntimeException(e);
+      throw new RuntimeException(
+          "Failed to uncompress enum block for t::b::c -> " + tableId + "::" + blockId + "::" + colId, e);
     }
     eColumn.setDataByte(unCompressed);
 

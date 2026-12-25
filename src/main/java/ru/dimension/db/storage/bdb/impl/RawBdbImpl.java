@@ -43,6 +43,276 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
     this.primaryIndexDataColumn = store.getPrimaryIndex(ColumnKey.class, RColumn.class);
   }
 
+  /** Объединение блоков: unions the column lists of two block headers. */
+  private static Metadata mergeMetadata(Metadata existing, Metadata fresh) {
+    java.util.LinkedHashMap<Integer, Byte> rawColumns = new java.util.LinkedHashMap<>();
+    int[] oldIds = existing.getRawColIds() == null ? new int[0] : existing.getRawColIds();
+    byte[] oldKeys = existing.getRawCTypeKeys() == null ? new byte[0] : existing.getRawCTypeKeys();
+    for (int i = 0; i < oldIds.length; i++) {
+      rawColumns.put(oldIds[i], i < oldKeys.length ? oldKeys[i] : 0);
+    }
+    int[] newIds = fresh.getRawColIds() == null ? new int[0] : fresh.getRawColIds();
+    byte[] newKeys = fresh.getRawCTypeKeys() == null ? new byte[0] : fresh.getRawCTypeKeys();
+    for (int i = 0; i < newIds.length; i++) {
+      rawColumns.putIfAbsent(newIds[i], i < newKeys.length ? newKeys[i] : 0);
+    }
+
+    int[] rawColIds = rawColumns.keySet().stream().mapToInt(Integer::intValue).toArray();
+    byte[] rawCTypeKeys = new byte[rawColIds.length];
+    int i = 0;
+    for (Byte key : rawColumns.values()) {
+      rawCTypeKeys[i++] = key;
+    }
+
+    return Metadata.builder()
+        .metadataKey(existing.getMetadataKey())
+        .rawCTypeKeys(rawCTypeKeys)
+        .rawColIds(rawColIds)
+        .enumColIds(union(existing.getEnumColIds(), fresh.getEnumColIds()))
+        .histogramColIds(union(existing.getHistogramColIds(), fresh.getHistogramColIds()))
+        .build();
+  }
+
+  private static int[] union(int[] a, int[] b) {
+    java.util.LinkedHashSet<Integer> set = new java.util.LinkedHashSet<>();
+    if (a != null) for (int v : a) set.add(v);
+    if (b != null) for (int v : b) set.add(v);
+    return set.stream().mapToInt(Integer::intValue).toArray();
+  }
+
+  /** Array-aware comparison (Lombok equals is reference-based for arrays). */
+  private static boolean rColumnEquals(RColumn a, RColumn b) {
+    if (!java.util.Objects.equals(a.getCompressionType(), b.getCompressionType())) {
+      return false;
+    }
+    return Arrays.equals(a.getDataByte(), b.getDataByte())
+        && Arrays.equals(a.getDataInt(), b.getDataInt())
+        && Arrays.equals(a.getDataLong(), b.getDataLong())
+        && Arrays.equals(a.getDataFloat(), b.getDataFloat())
+        && Arrays.equals(a.getDataDouble(), b.getDataDouble())
+        && Arrays.equals(a.getDataString(), b.getDataString());
+  }
+
+  private static boolean metadataEquals(Metadata a, Metadata b) {    return Arrays.equals(a.getRawCTypeKeys(), b.getRawCTypeKeys())
+        && Arrays.equals(a.getRawColIds(), b.getRawColIds())
+        && Arrays.equals(a.getEnumColIds(), b.getEnumColIds())
+        && Arrays.equals(a.getHistogramColIds(), b.getHistogramColIds());
+  }
+
+  /**
+   * Two batches may start with the same timestamp. Re-writing identical content is
+   * an idempotent no-op; different content is merged into the existing block
+   * (values are appended), so nothing is lost.
+   */
+  private void putColumn(RColumn rColumn) {
+    ColumnKey key = rColumn.getColumnKey();
+    RColumn existing = this.primaryIndexDataColumn.get(key);
+    if (existing != null) {
+      if (rColumnEquals(existing, rColumn)) {
+        return;
+      }
+      this.primaryIndexDataColumn.put(mergeRColumn(existing, rColumn));
+      return;
+    }
+    if (!this.primaryIndexDataColumn.putNoOverwrite(rColumn)) {
+      throw new IllegalStateException(
+          "Block column already exists: tableId=" + key.getTableId()
+              + ", blockId=" + key.getBlockId() + ", colId=" + key.getColId());
+    }
+  }
+
+  /**
+   * Объединение блоков: appends the fresh column values to the existing ones.
+   * Compressed columns are decompressed, concatenated and re-compressed with the
+   * compression type of the fresh write; strings are merged with their
+   * code-point length arrays.
+   */
+  private RColumn mergeRColumn(RColumn existing, RColumn fresh) {
+    CompressType type = fresh.getCompressionType() == null ? CompressType.NONE : fresh.getCompressionType();
+    RColumn.RColumnBuilder builder = RColumn.builder()
+        .columnKey(existing.getColumnKey())
+        .compressionType(type);
+    try {
+      switch (type) {
+        case STRING -> {
+          String[] merged = concatArrays(rawStrings(existing), rawStrings(fresh), new String[0]);
+          int[] lengths = new int[merged.length];
+          StringBuilder sb = new StringBuilder();
+          for (int i = 0; i < merged.length; i++) {
+            lengths[i] = (int) merged[i].codePoints().count();
+            sb.append(merged[i]);
+          }
+          builder.dataInt(lengths);
+          builder.dataByte(Snappy.compress(sb.toString()));
+        }
+        case INT -> builder.dataByte(Snappy.compress(
+            concatArrays(rawInts(existing), rawInts(fresh), new int[0])));
+        case LONG -> builder.dataByte(Snappy.compress(
+            concatArrays(rawLongs(existing), rawLongs(fresh), new long[0])));
+        case FLOAT -> {
+          float[] merged = concatArrays(rawFloats(existing), rawFloats(fresh), new float[0]);
+          double[] doubles = new double[merged.length];
+          for (int i = 0; i < merged.length; i++) {
+            doubles[i] = merged[i];
+          }
+          builder.dataByte(Snappy.compress(doubles));
+        }
+        case DOUBLE -> builder.dataByte(Snappy.compress(
+            concatArrays(rawDoubles(existing), rawDoubles(fresh), new double[0])));
+        default -> {
+          if (fresh.getDataByte() != null || existing.getDataByte() != null) {
+            builder.dataByte(concatArrays(
+                existing.getDataByte() == null ? new byte[0] : existing.getDataByte(),
+                fresh.getDataByte() == null ? new byte[0] : fresh.getDataByte(),
+                new byte[0]));
+          }
+          if (fresh.getDataInt() != null || existing.getDataInt() != null) {
+            builder.dataInt(concatArrays(rawInts(existing), rawInts(fresh), new int[0]));
+          }
+          if (fresh.getDataLong() != null || existing.getDataLong() != null) {
+            builder.dataLong(concatArrays(rawLongs(existing), rawLongs(fresh), new long[0]));
+          }
+          if (fresh.getDataFloat() != null || existing.getDataFloat() != null) {
+            builder.dataFloat(concatArrays(rawFloats(existing), rawFloats(fresh), new float[0]));
+          }
+          if (fresh.getDataDouble() != null || existing.getDataDouble() != null) {
+            builder.dataDouble(concatArrays(rawDoubles(existing), rawDoubles(fresh), new double[0]));
+          }
+          if (fresh.getDataString() != null || existing.getDataString() != null) {
+            builder.dataString(concatArrays(rawStrings(existing), rawStrings(fresh), new String[0]));
+          }
+        }
+      }
+    } catch (IOException e) {
+      ColumnKey key = existing.getColumnKey();
+      throw new RuntimeException("Failed to merge block columns: tableId=" + key.getTableId()
+          + ", blockId=" + key.getBlockId() + ", colId=" + key.getColId(), e);
+    }
+    return builder.build();
+  }
+
+  private int[] rawInts(RColumn c) {
+    if (c.getDataInt() != null) {
+      return c.getDataInt();
+    }
+    if (c.getDataByte() != null && CompressType.INT.equals(c.getCompressionType())) {
+      try {
+      return Snappy.uncompressIntArray(c.getDataByte());
+      } catch (IOException e) {
+      throw new RuntimeException("Failed to decompress int column for merge", e);
+      }
+    }
+    return new int[0];
+  }
+
+  private long[] rawLongs(RColumn c) {
+    if (c.getDataLong() != null) {
+      return c.getDataLong();
+    }
+    if (c.getDataByte() != null && CompressType.LONG.equals(c.getCompressionType())) {
+      try {
+      return Snappy.uncompressLongArray(c.getDataByte());
+      } catch (IOException e) {
+      throw new RuntimeException("Failed to decompress long column for merge", e);
+      }
+    }
+    return new long[0];
+  }
+
+  private float[] rawFloats(RColumn c) {
+    if (c.getDataFloat() != null) {
+      return c.getDataFloat();
+    }
+    if (c.getDataByte() != null && CompressType.FLOAT.equals(c.getCompressionType())) {
+      try {
+      return convertDoubleArrayToFloatArray(Snappy.uncompressDoubleArray(c.getDataByte()));
+      } catch (IOException e) {
+      throw new RuntimeException("Failed to decompress float column for merge", e);
+      }
+    }
+    return new float[0];
+  }
+
+  private double[] rawDoubles(RColumn c) {
+    if (c.getDataDouble() != null) {
+      return c.getDataDouble();
+    }
+    if (c.getDataByte() != null && CompressType.DOUBLE.equals(c.getCompressionType())) {
+      try {
+      return Snappy.uncompressDoubleArray(c.getDataByte());
+      } catch (IOException e) {
+      throw new RuntimeException("Failed to decompress double column for merge", e);
+      }
+    }
+    return new double[0];
+  }
+
+  private String[] rawStrings(RColumn c) {
+    if (c.getDataString() != null) {
+      return c.getDataString();
+    }
+    if (c.getDataByte() != null && CompressType.STRING.equals(c.getCompressionType())
+        && c.getDataInt() != null) {
+      String uncompressed;
+      try {
+      uncompressed = Snappy.uncompressString(c.getDataByte());
+      } catch (IOException e) {
+      throw new RuntimeException("Failed to decompress string column for merge", e);
+      }
+      String[] result = new String[c.getDataInt().length];
+      int pos = 0;
+      for (int i = 0; i < c.getDataInt().length; i++) {
+        int next = uncompressed.offsetByCodePoints(pos, c.getDataInt()[i]);
+        result[i] = uncompressed.substring(pos, next);
+        pos = next;
+      }
+      return result;
+    }
+    return new String[0];
+  }
+
+  private static int[] concatArrays(int[] a, int[] b, int[] ignored) {
+    int[] result = new int[a.length + b.length];
+    System.arraycopy(a, 0, result, 0, a.length);
+    System.arraycopy(b, 0, result, a.length, b.length);
+    return result;
+  }
+
+  private static long[] concatArrays(long[] a, long[] b, long[] ignored) {
+    long[] result = new long[a.length + b.length];
+    System.arraycopy(a, 0, result, 0, a.length);
+    System.arraycopy(b, 0, result, a.length, b.length);
+    return result;
+  }
+
+  private static float[] concatArrays(float[] a, float[] b, float[] ignored) {
+    float[] result = new float[a.length + b.length];
+    System.arraycopy(a, 0, result, 0, a.length);
+    System.arraycopy(b, 0, result, a.length, b.length);
+    return result;
+  }
+
+  private static double[] concatArrays(double[] a, double[] b, double[] ignored) {
+    double[] result = new double[a.length + b.length];
+    System.arraycopy(a, 0, result, 0, a.length);
+    System.arraycopy(b, 0, result, a.length, b.length);
+    return result;
+  }
+
+  private static byte[] concatArrays(byte[] a, byte[] b, byte[] ignored) {
+    byte[] result = new byte[a.length + b.length];
+    System.arraycopy(a, 0, result, 0, a.length);
+    System.arraycopy(b, 0, result, a.length, b.length);
+    return result;
+  }
+
+  private static String[] concatArrays(String[] a, String[] b, String[] ignored) {
+    String[] result = new String[a.length + b.length];
+    System.arraycopy(a, 0, result, 0, a.length);
+    System.arraycopy(b, 0, result, a.length, b.length);
+    return result;
+  }
+
   @Override
   public void putMetadata(byte tableId,
                           long blockId,
@@ -50,12 +320,25 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
                           int[] rawColIds,
                           int[] enumColIds,
                           int[] histogramColIds) {
-    this.primaryIndex.putNoOverwrite(
-        new Metadata(MetadataKey.builder()
-                         .tableId(tableId)
-                         .blockId(blockId)
-                         .build(), rawCTypeKeys, rawColIds, enumColIds, histogramColIds)
-    );
+    Metadata metadata = new Metadata(MetadataKey.builder()
+        .tableId(tableId)
+        .blockId(blockId)
+        .build(), rawCTypeKeys, rawColIds, enumColIds, histogramColIds);
+
+    Metadata existing = this.primaryIndex.get(metadata.getMetadataKey());
+    if (existing != null) {
+      if (metadataEquals(existing, metadata)) {
+        return;
+      }
+      // Объединение блоков: the second batch may carry extra columns — extend the header
+      this.primaryIndex.put(mergeMetadata(existing, metadata));
+      return;
+    }
+
+    if (!this.primaryIndex.putNoOverwrite(metadata)) {
+      throw new IllegalStateException(
+          "Block metadata already exists: tableId=" + tableId + ", blockId=" + blockId);
+    }
   }
 
   @Override
@@ -64,7 +347,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
                       int[] mapping,
                       byte[][] data) {
     for (int i = 0; i < mapping.length; i++) {
-      this.primaryIndexDataColumn.putNoOverwrite(
+      putColumn(
           RColumn.builder()
               .columnKey(ColumnKey.builder().tableId(tableId).blockId(blockId).colId(mapping[i]).build())
               .dataByte(data[i]).build());
@@ -77,7 +360,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
                      int[] mapping,
                      int[][] data) {
     for (int i = 0; i < mapping.length; i++) {
-      this.primaryIndexDataColumn.putNoOverwrite(
+      putColumn(
           RColumn.builder()
               .columnKey(ColumnKey.builder().tableId(tableId).blockId(blockId).colId(mapping[i]).build())
               .dataInt(data[i]).build());
@@ -90,7 +373,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
                       int[] mapping,
                       long[][] data) {
     for (int i = 0; i < mapping.length; i++) {
-      this.primaryIndexDataColumn.putNoOverwrite(
+      putColumn(
           RColumn.builder()
               .columnKey(ColumnKey.builder().tableId(tableId).blockId(blockId).colId(mapping[i]).build())
               .dataLong(data[i]).build());
@@ -103,7 +386,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
                        int[] mapping,
                        float[][] data) {
     for (int i = 0; i < mapping.length; i++) {
-      this.primaryIndexDataColumn.putNoOverwrite(
+      putColumn(
           RColumn.builder()
               .columnKey(ColumnKey.builder().tableId(tableId).blockId(blockId).colId(mapping[i]).build())
               .dataFloat(data[i]).build());
@@ -116,7 +399,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
                         int[] mapping,
                         double[][] data) {
     for (int i = 0; i < mapping.length; i++) {
-      this.primaryIndexDataColumn.putNoOverwrite(
+      putColumn(
           RColumn.builder()
               .columnKey(ColumnKey.builder().tableId(tableId).blockId(blockId).colId(mapping[i]).build())
               .dataDouble(data[i]).build());
@@ -129,7 +412,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
                         int[] mapping,
                         String[][] data) {
     for (int i = 0; i < mapping.length; i++) {
-      this.primaryIndexDataColumn.putNoOverwrite(
+      putColumn(
           RColumn.builder()
               .columnKey(ColumnKey.builder().tableId(tableId).blockId(blockId).colId(mapping[i]).build())
               .dataString(data[i]).build());
@@ -142,7 +425,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
                       int[] mapping,
                       byte[][] data) {
     for (int i = 0; i < mapping.length; i++) {
-      this.primaryIndexDataColumn.putNoOverwrite(
+      putColumn(
           RColumn.builder()
               .columnKey(ColumnKey.builder().tableId(tableId).blockId(blockId).colId(mapping[i]).build())
               .dataByte(data[i]).build());
@@ -167,7 +450,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
       throws IOException {
 
     for (int i = 0; i < rawDataTimeStampMapping.size(); i++) {
-      this.primaryIndexDataColumn.putNoOverwrite(
+      putColumn(
           RColumn.builder().columnKey(
                   ColumnKey.builder().tableId(tableId).blockId(blockId).colId(rawDataTimeStampMapping.get(i)).build())
               .compressionType(CompressType.LONG)
@@ -175,7 +458,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
     }
 
     for (int i = 0; i < rawDataIntMapping.size(); i++) {
-      this.primaryIndexDataColumn.putNoOverwrite(
+      putColumn(
           RColumn.builder().columnKey(
                   ColumnKey.builder().tableId(tableId).blockId(blockId).colId(rawDataIntMapping.get(i)).build())
               .compressionType(CompressType.INT)
@@ -183,7 +466,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
     }
 
     for (int i = 0; i < rawDataLongMapping.size(); i++) {
-      this.primaryIndexDataColumn.putNoOverwrite(
+      putColumn(
           RColumn.builder().columnKey(
                   ColumnKey.builder().tableId(tableId).blockId(blockId).colId(rawDataLongMapping.get(i)).build())
               .compressionType(CompressType.LONG)
@@ -191,7 +474,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
     }
 
     for (int i = 0; i < rawDataFloatMapping.size(); i++) {
-      this.primaryIndexDataColumn.putNoOverwrite(
+      putColumn(
           RColumn.builder().columnKey(
                   ColumnKey.builder().tableId(tableId).blockId(blockId).colId(rawDataFloatMapping.get(i)).build())
               .compressionType(CompressType.FLOAT)
@@ -200,7 +483,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
     }
 
     for (int i = 0; i < rawDataDoubleMapping.size(); i++) {
-      this.primaryIndexDataColumn.putNoOverwrite(
+      putColumn(
           RColumn.builder().columnKey(
                   ColumnKey.builder().tableId(tableId).blockId(blockId).colId(rawDataDoubleMapping.get(i)).build())
               .compressionType(CompressType.DOUBLE)
@@ -213,7 +496,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
           .mapToInt(s -> (int) s.codePoints().count())
           .toArray();
 
-      this.primaryIndexDataColumn.putNoOverwrite(
+      putColumn(
           RColumn.builder().columnKey(
                   ColumnKey.builder().tableId(tableId).blockId(blockId).colId(rawDataStringMapping.get(i)).build())
               .compressionType(CompressType.STRING)
@@ -241,7 +524,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
 
     rawDataTimeStampMapping.forEach((colId, i) -> {
       try {
-        this.primaryIndexDataColumn.putNoOverwrite(
+      putColumn(
             RColumn.builder().columnKey(
                     ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build())
                 .compressionType(CompressType.LONG)
@@ -253,7 +536,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
 
     rawDataIntMapping.forEach((colId, i) -> {
       try {
-        this.primaryIndexDataColumn.putNoOverwrite(
+      putColumn(
             RColumn.builder().columnKey(
                     ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build())
                 .compressionType(CompressType.INT)
@@ -266,7 +549,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
 
     rawDataLongMapping.forEach((colId, i) -> {
       try {
-        this.primaryIndexDataColumn.putNoOverwrite(
+      putColumn(
             RColumn.builder().columnKey(
                     ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build())
                 .compressionType(CompressType.LONG)
@@ -279,7 +562,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
 
     rawDataFloatMapping.forEach((colId, i) -> {
       try {
-        this.primaryIndexDataColumn.putNoOverwrite(
+      putColumn(
             RColumn.builder().columnKey(
                     ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build())
                 .compressionType(CompressType.FLOAT)
@@ -292,7 +575,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
 
     rawDataDoubleMapping.forEach((colId, i) -> {
       try {
-        this.primaryIndexDataColumn.putNoOverwrite(
+      putColumn(
             RColumn.builder().columnKey(
                     ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build())
                 .compressionType(CompressType.DOUBLE)
@@ -309,7 +592,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
             .mapToInt(s -> (int) s.codePoints().count())
             .toArray();
 
-        this.primaryIndexDataColumn.putNoOverwrite(
+      putColumn(
             RColumn.builder().columnKey(
                     ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build())
                 .compressionType(CompressType.STRING)
@@ -329,7 +612,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
                             List<List<Long>> rawDataTimestamp) {
     rawDataTimeStampMapping.forEach((colId, i) -> {
       try {
-        this.primaryIndexDataColumn.putNoOverwrite(
+        this.putColumn(
             RColumn.builder().columnKey(
                     ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build())
                 .compressionType(CompressType.LONG)
@@ -353,9 +636,12 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
         try {
           switch (cType) {
             case INT -> {
-              int[] intArray = dataList.stream().mapToInt(o -> (Integer) o).toArray();
+              int[] intArray = dataList.stream()
+                  .mapToInt(o -> (o == null) ? ru.dimension.db.service.mapping.Mapper.INT_NULL
+                                            : ((Number) o).intValue())
+                  .toArray();
               byte[] compressedInts = Snappy.compress(intArray);
-              primaryIndexDataColumn.putNoOverwrite(
+              putColumn(
                   RColumn.builder()
                       .columnKey(ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build())
                       .compressionType(CompressType.INT)
@@ -363,9 +649,12 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
                       .build());
             }
             case LONG -> {
-              long[] longArray = dataList.stream().mapToLong(o -> (Long) o).toArray();
+              long[] longArray = dataList.stream()
+                  .mapToLong(o -> (o == null) ? ru.dimension.db.service.mapping.Mapper.LONG_NULL
+                                              : ((Number) o).longValue())
+                  .toArray();
               byte[] compressedLongs = Snappy.compress(longArray);
-              primaryIndexDataColumn.putNoOverwrite(
+              putColumn(
                   RColumn.builder()
                       .columnKey(ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build())
                       .compressionType(CompressType.LONG)
@@ -375,10 +664,13 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
             case FLOAT -> {
               double[] doubleArrayForFloats = new double[dataList.size()];
               for (int i = 0; i < dataList.size(); i++) {
-                doubleArrayForFloats[i] = (Float) dataList.get(i);
+                Object o = dataList.get(i);
+                doubleArrayForFloats[i] = (o == null)
+                    ? ru.dimension.db.service.mapping.Mapper.FLOAT_NULL
+                    : ((Number) o).floatValue();
               }
               byte[] compressedFloats = Snappy.compress(doubleArrayForFloats);
-              primaryIndexDataColumn.putNoOverwrite(
+              putColumn(
                   RColumn.builder()
                       .columnKey(ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build())
                       .compressionType(CompressType.FLOAT)
@@ -386,9 +678,12 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
                       .build());
             }
             case DOUBLE -> {
-              double[] doubleArray = dataList.stream().mapToDouble(o -> (Double) o).toArray();
+              double[] doubleArray = dataList.stream()
+                  .mapToDouble(o -> (o == null) ? ru.dimension.db.service.mapping.Mapper.DOUBLE_NULL
+                                                : ((Number) o).doubleValue())
+                  .toArray();
               byte[] compressedDoubles = Snappy.compress(doubleArray);
-              primaryIndexDataColumn.putNoOverwrite(
+              putColumn(
                   RColumn.builder()
                       .columnKey(ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build())
                       .compressionType(CompressType.DOUBLE)
@@ -398,11 +693,13 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
             case STRING -> {
               List<String> stringList = (List<String>) (List<?>) dataList;
               int[] lengthArray = stringList.stream()
-                  .mapToInt(s -> (int) s.codePoints().count())
+                  .mapToInt(s -> (int) (s == null ? "" : s).codePoints().count())
                   .toArray();
-              String concatenated = String.join("", stringList);
+              String concatenated = stringList.stream()
+                  .map(s -> s == null ? "" : s)
+                  .reduce("", String::concat);
               byte[] compressedString = Snappy.compress(concatenated);
-              primaryIndexDataColumn.putNoOverwrite(
+              putColumn(
                   RColumn.builder()
                       .columnKey(ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build())
                       .compressionType(CompressType.STRING)
@@ -410,6 +707,8 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
                       .dataByte(compressedString)
                       .build());
             }
+            default -> throw new IllegalArgumentException(
+                "Unsupported CType for compressed write: " + cType + " (colId=" + colId + ")");
           }
         } catch (IOException e) {
           throw new RuntimeException("Compression error for column " + colId, e);
@@ -437,10 +736,9 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
     try {
       return Snappy.uncompress(rColumn.getDataByte());
     } catch (Exception e) {
-      log.catching(e);
+      throw new RuntimeException("Failed to read raw byte column t::b::c -> "
+          + tableId + "::" + blockId + "::" + colId, e);
     }
-
-    return new byte[0];
   }
 
   @Override
@@ -462,10 +760,9 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
     try {
       return Snappy.uncompressIntArray(rColumn.getDataByte());
     } catch (Exception e) {
-      log.catching(e);
+      throw new RuntimeException("Failed to read raw int column t::b::c -> "
+          + tableId + "::" + blockId + "::" + colId, e);
     }
-
-    return new int[0];
   }
 
   @Override
@@ -487,10 +784,9 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
     try {
       return Snappy.uncompressLongArray(rColumn.getDataByte());
     } catch (Exception e) {
-      log.catching(e);
+      throw new RuntimeException("Failed to read raw long column t::b::c -> "
+          + tableId + "::" + blockId + "::" + colId, e);
     }
-
-    return new long[0];
   }
 
   @Override
@@ -512,10 +808,9 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
     try {
       return convertDoubleArrayToFloatArray(Snappy.uncompressDoubleArray(rColumn.getDataByte()));
     } catch (Exception e) {
-      log.catching(e);
+      throw new RuntimeException("Failed to read raw float column t::b::c -> "
+          + tableId + "::" + blockId + "::" + colId, e);
     }
-
-    return new float[0];
   }
 
   @Override
@@ -537,10 +832,9 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
     try {
       return Snappy.uncompressDoubleArray(rColumn.getDataByte());
     } catch (Exception e) {
-      log.catching(e);
+      throw new RuntimeException("Failed to read raw double column t::b::c -> "
+          + tableId + "::" + blockId + "::" + colId, e);
     }
-
-    return new double[0];
   }
 
   @Override
@@ -562,18 +856,18 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
     try {
       String uncompressString = Snappy.uncompressString(rColumn.getDataByte());
       List<String> dataString = new ArrayList<>();
-      AtomicLong counter = new AtomicLong(0);
-      Arrays.stream(rColumn.getDataInt())
-          .asLongStream()
-          .forEach(l ->
-                       dataString.add(uncompressString.substring((int) counter.get(), (int) (counter.addAndGet(l)))));
+      int pos = 0;
+      for (int length : rColumn.getDataInt()) {
+        int next = uncompressString.offsetByCodePoints(pos, length);
+        dataString.add(uncompressString.substring(pos, next));
+        pos = next;
+      }
 
       return getStringFromList(dataString);
     } catch (Exception e) {
-      log.catching(e);
+      throw new RuntimeException("Failed to read raw string column t::b::c -> "
+          + tableId + "::" + blockId + "::" + colId, e);
     }
-
-    return new String[0];
   }
 
   @Override
@@ -591,7 +885,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
         list.add(metadata.getMetadataKey().getBlockId());
       }
     } catch (Exception e) {
-      log.error(e.getMessage());
+      throw new RuntimeException("Failed to list block ids for tableId=" + tableId, e);
     }
 
     return list;
@@ -608,8 +902,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
     Metadata metadata = this.primaryIndex.get(metadataKey);
 
     if (metadata == null) {
-      log.info("No data found for metadata key -> " + metadataKey);
-      return new Metadata();
+      throw new IllegalStateException("No metadata found for key -> " + metadataKey);
     }
 
     return metadata;
@@ -643,12 +936,50 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
     return getLastBlockIdLocal(tableId, 0L, Long.MAX_VALUE);
   }
 
+  /**
+   * The block that started before {@code begin} but holds rows inside
+   * [begin, end] is considered as well.
+   *
+   * Note: despite the name, the returned value is the greatest timestamp found in the
+   * range (not a block id). Callers treat it as the last known timestamp.
+   */
   @Override
   public long getLastBlockId(byte tableId,
                              int tsColId,
                              long begin,
                              long end) {
-    return getLastBlockIdLocal(tableId, tsColId, begin, end);
+    java.util.List<Long> candidates = new ArrayList<>();
+    if (begin > 0) {
+      long prev = getLastBlockIdLocal(tableId, 0L, begin - 1);
+      if (prev != 0L) {
+        candidates.add(prev);
+      }
+    }
+
+    MetadataKey beginMK = MetadataKey.builder().tableId(tableId).blockId(begin).build();
+    MetadataKey endMK = MetadataKey.builder().tableId(tableId).blockId(end).build();
+
+    try (EntityCursor<MetadataKey> cursor = this.primaryIndex.keys(beginMK, true, endMK, true)) {
+      for (MetadataKey metadataKey : cursor) {
+        candidates.add(metadataKey.getBlockId());
+      }
+    }
+
+    java.util.Collections.reverse(candidates);
+    for (long candidateBlockId : candidates) {
+      long[] timestamps = getRawLong(tableId, candidateBlockId, tsColId);
+      long maxInRange = Long.MIN_VALUE;
+      for (long ts : timestamps) {
+        if (ts >= begin && ts <= end && ts > maxInRange) {
+          maxInRange = ts;
+        }
+      }
+      if (maxInRange != Long.MIN_VALUE) {
+        return maxInRange;
+      }
+    }
+
+    return 0L;
   }
 
   @Override
@@ -770,7 +1101,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
         blockId.set(Math.min(blockId.get(), metadataKey.getBlockId()));
       }
     } catch (Exception e) {
-      log.error(e.getMessage());
+      throw new RuntimeException("Failed to find first block id for tableId=" + tableId, e);
     }
 
     return blockId.get();

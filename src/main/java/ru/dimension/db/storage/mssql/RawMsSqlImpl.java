@@ -41,7 +41,7 @@ public class RawMsSqlImpl extends QueryJdbcApi implements RawDAO {
     this.metaModelApi = metaModelApi;
 
     this.databaseDialect = new MsSqlDialect();
-    this.primaryIndex = new HashMap<>();
+    this.primaryIndex = new java.util.concurrent.ConcurrentHashMap<>();
   }
 
   @Override

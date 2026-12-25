@@ -12,6 +12,7 @@ import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -21,6 +22,7 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import lombok.extern.log4j.Log4j2;
 import ru.dimension.db.metadata.DataType;
+import ru.dimension.db.model.CompareFunction;
 import ru.dimension.db.model.filter.CompositeFilter;
 import ru.dimension.db.model.filter.FilterCondition;
 import ru.dimension.db.model.filter.LogicalOperator;
@@ -251,7 +253,7 @@ public abstract class CommonServiceApi {
           if (longVals[i] == Mapper.LONG_NULL) {
             resL[i] = "";
           } else if (isDateTimeType(cProfile.getCsType().getDType())) {
-            resL[i] = getDateForLongShorted(Math.toIntExact(longVals[i] / 1000));
+            resL[i] = getDateForLongShorted(longVals[i]);
           } else {
             resL[i] = String.valueOf(longVals[i]);
           }
@@ -353,7 +355,7 @@ public abstract class CommonServiceApi {
         if (vals == null) return new double[0];
         double[] res = new double[vals.length];
         for (int i = 0; i < vals.length; i++)
-          res[i] = (vals[i] == Mapper.INT_NULL) ? 0 : vals[i];
+          res[i] = (vals[i] == Mapper.INT_NULL) ? Double.NaN : vals[i];
         return res;
       }
       case LONG -> {
@@ -361,7 +363,7 @@ public abstract class CommonServiceApi {
         if (vals == null) return new double[0];
         double[] res = new double[vals.length];
         for (int i = 0; i < vals.length; i++)
-          res[i] = (vals[i] == Mapper.LONG_NULL) ? 0 : vals[i];
+          res[i] = (vals[i] == Mapper.LONG_NULL) ? Double.NaN : vals[i];
         return res;
       }
       case FLOAT -> {
@@ -369,7 +371,7 @@ public abstract class CommonServiceApi {
         if (vals == null) return new double[0];
         double[] res = new double[vals.length];
         for (int i = 0; i < vals.length; i++)
-          res[i] = (vals[i] == Mapper.FLOAT_NULL) ? 0 : vals[i];
+          res[i] = (vals[i] == Mapper.FLOAT_NULL) ? Double.NaN : vals[i];
         return res;
       }
       case DOUBLE -> {
@@ -377,7 +379,7 @@ public abstract class CommonServiceApi {
         if (vals == null) return new double[0];
         double[] res = new double[vals.length];
         for (int i = 0; i < vals.length; i++)
-          res[i] = (vals[i] == Mapper.DOUBLE_NULL) ? 0 : vals[i];
+          res[i] = (vals[i] == Mapper.DOUBLE_NULL) ? Double.NaN : vals[i];
         return res;
       }
       default -> {
@@ -458,15 +460,17 @@ public abstract class CommonServiceApi {
   }
 
   private boolean isDateTimeType(DataType type) {
-    return type == DataType.TIMESTAMP ||
+    return type == DataType.DATE ||
+        type == DataType.DATE32 ||
+        type == DataType.TIMESTAMP ||
         type == DataType.TIMESTAMPTZ ||
         type == DataType.DATETIME ||
         type == DataType.DATETIME2 ||
         type == DataType.SMALLDATETIME;
   }
 
-  private String getDateForLongShorted(int longDate) {
-    return DateHelper.format(longDate);
+  private String getDateForLongShorted(long epochMilli) {
+    return DateHelper.format(epochMilli);
   }
 
   protected LocalDateTime toLocalDateTime(long epochMilli) {
@@ -773,11 +777,10 @@ public abstract class CommonServiceApi {
           for (FilterCondition c : filter.getConditions()) {
             String[] values = cache.get(c);
             if (values == null || i >= values.length) {
-              rowAccepted = false;
-              break;
+              throw new IllegalStateException("Filter column is not readable: "
+                  + c.getCProfile().getColName());
             }
             String v = values[i];
-            v = formatFloatingPoint(v, c.getCProfile().getCsType().getCType());
             if (!valueMatchesCondition(v, c)) {
               rowAccepted = false;
               break;
@@ -790,7 +793,6 @@ public abstract class CommonServiceApi {
             String[] values = cache.get(c);
             if (values != null && i < values.length) {
               String v = values[i];
-              v = formatFloatingPoint(v, c.getCProfile().getCsType().getCType());
               if (valueMatchesCondition(v, c)) {
                 rowAccepted = true;
                 break;
@@ -848,9 +850,9 @@ public abstract class CommonServiceApi {
     DataType dataType = condition.getCProfile().getCsType().getDType();
 
     if (DataType.MAP.equals(dataType)) {
-      return mapValueMatches(rawValue, condition.getFilterData());
+      return mapValueMatches(rawValue, condition.getFilterData(), condition.getCompareFunction());
     } else if (DataType.ARRAY.equals(dataType)) {
-      return arrayValueMatches(rawValue, condition.getFilterData());
+      return arrayValueMatches(rawValue, condition.getFilterData(), condition.getCompareFunction());
     } else {
       return scalarValueMatches(rawValue, condition);
     }
@@ -868,15 +870,19 @@ public abstract class CommonServiceApi {
     switch (condition.getCompareFunction()) {
       case EQUAL:
         for (String filter : filterData) {
-          if (filter != null && filter.equals(rawValue)) {
+          if (filter == null) continue;
+          if (filter.equals(rawValue)) {
+            return true;
+          }
+          if (numericEquals(filter, rawValue)) {
             return true;
           }
         }
         return false;
       case CONTAIN:
-        String lowerValue = rawValue.toLowerCase();
+        String lowerValue = rawValue.toLowerCase(Locale.ROOT);
         for (String filter : filterData) {
-          if (filter != null && lowerValue.contains(filter.toLowerCase())) {
+          if (filter != null && lowerValue.contains(filter.toLowerCase(Locale.ROOT))) {
             return true;
           }
         }
@@ -886,14 +892,34 @@ public abstract class CommonServiceApi {
     }
   }
 
-  protected boolean mapValueMatches(String rawValue, String[] filterKeys) {
+  private boolean numericEquals(String a, String b) {
+    try {
+      return Double.parseDouble(a) == Double.parseDouble(b);
+    } catch (NumberFormatException e) {
+      return false;
+    }
+  }
+
+  protected boolean mapValueMatches(String rawValue,
+                                    String[] filterKeys,
+                                    CompareFunction compareFunction) {
     if (rawValue == null || rawValue.isEmpty() || filterKeys == null || filterKeys.length == 0) {
       return false;
     }
+    boolean anyKey = false;
     try {
       Map<String, Number> parsedMap = parseStringToTypedMap(rawValue, String::new, MapArrayUtil::parseNumber, "=");
       for (String key : filterKeys) {
-        if (key != null && parsedMap.containsKey(key.trim())) {
+        if (key == null) continue;
+        anyKey = true;
+        if (compareFunction == CompareFunction.CONTAIN) {
+          boolean matched = parsedMap.keySet().stream()
+              .anyMatch(k -> k != null && k.toLowerCase(Locale.ROOT)
+                  .contains(key.trim().toLowerCase(Locale.ROOT)));
+          if (matched) {
+            return true;
+          }
+        } else if (parsedMap.containsKey(key.trim())) {
           return true;
         }
       }
@@ -909,7 +935,9 @@ public abstract class CommonServiceApi {
     return false;
   }
 
-  protected boolean arrayValueMatches(String rawValue, String[] filterElements) {
+  protected boolean arrayValueMatches(String rawValue,
+                                      String[] filterElements,
+                                      CompareFunction compareFunction) {
     if (rawValue == null || rawValue.isEmpty() || filterElements == null || filterElements.length == 0) {
       return false;
     }
@@ -919,7 +947,14 @@ public abstract class CommonServiceApi {
           .map(String::trim)
           .collect(Collectors.toSet());
       for (String filter : filterElements) {
-        if (filter != null && elements.contains(filter.trim())) {
+        if (filter == null) continue;
+        if (compareFunction == CompareFunction.CONTAIN) {
+          boolean matched = elements.stream()
+              .anyMatch(e -> e.toLowerCase(Locale.ROOT).contains(filter.trim().toLowerCase(Locale.ROOT)));
+          if (matched) {
+            return true;
+          }
+        } else if (elements.contains(filter.trim())) {
           return true;
         }
       }

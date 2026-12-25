@@ -145,7 +145,7 @@ public class UStore extends CommonServiceApi {
         if (intValue == null) {
           throw new IllegalStateException("Enum value not found for byte: " + b);
         }
-        rawData.add(convertIntToObject(value, cProfile));
+        rawData.add(convertIntToObject(intValue, cProfile));
       }
       rawData.add(iR, convertIntToObject(value, cProfile));
 
@@ -297,12 +297,14 @@ public class UStore extends CommonServiceApi {
       CachedLastLinkedHashMap<Integer, Byte> dictionary = enumDictionaries.get(colId);
 
       dictionary.clear();
-      byte nextByte = 0;
+      // Codes must be issued from Byte.MIN_VALUE in insertion order, same as
+      // EnumHelper.getByteValue, so that EnumHelper.getIndexValue decodes them back.
+      byte nextByte = Byte.MIN_VALUE;
 
       try {
         for (int value : intValues) {
           if (!dictionary.containsKey(value)) {
-            if (nextByte == Byte.MAX_VALUE) {
+            if (dictionary.size() == 256) {
               throw new EnumByteExceedException("Byte limit exceeded");
             }
             dictionary.put(value, nextByte++);
@@ -357,13 +359,12 @@ public class UStore extends CommonServiceApi {
       sampleSize = (int) Math.ceil(totalRowCount * 0.01);
     }
 
-    int step = Math.max(1, totalRowCount / sampleSize);
     List<Integer> sampledValues = new ArrayList<>();
 
     try {
       if (currentType == SType.RAW) {
         List<Object> rawData = rawDataMap.get(colId);
-        for (int i = 0; i < totalRowCount; i += step) {
+        for (int i = 0; i < sampleSize; i++) {
           Object obj = rawData.get(i);
           int value = converter.convertRawToInt(obj, cProfile);
           sampledValues.add(value);
@@ -375,14 +376,14 @@ public class UStore extends CommonServiceApi {
         for (Map.Entry<Integer, Byte> e : dictionary.entrySet()) {
           reverseMap.put(e.getValue(), e.getKey());
         }
-        for (int i = 0; i < totalRowCount; i += step) {
+        for (int i = 0; i < sampleSize; i++) {
           byte b = enumData.get(i);
           Integer value = reverseMap.get(b);
           sampledValues.add(value != null ? value : 0);
         }
       } else if (currentType == SType.HISTOGRAM) {
         HEntry entry = histogramDataMap.get(colId);
-        for (int i = 0; i < totalRowCount; i += step) {
+        for (int i = 0; i < sampleSize; i++) {
           sampledValues.add(entry.getValueAtRow(i));
         }
       } else {
@@ -420,19 +421,23 @@ public class UStore extends CommonServiceApi {
     if (ndv > 0.5 * sampleSize) {
       return SType.RAW;
     } else {
-      return clusteringIndex >= 0.8 ? SType.HISTOGRAM : SType.ENUM;
+      SType result = clusteringIndex >= 0.8 ? SType.HISTOGRAM : SType.ENUM;
+      if (result == SType.ENUM && ndv > 256) {
+        return SType.RAW;
+      }
+      return result;
     }
   }
 
   private Object convertIntToObject(int value, CProfile cProfile) {
-    CType cType = Mapper.isCType(cProfile);
-
-    return switch (cType) {
-      case LONG -> converter.convertIntToLong(value, cProfile);
-      case FLOAT -> (float) converter.convertIntToDouble(value, cProfile);
+    if (value == Mapper.INT_NULL) {
+      return null;
+    }
+    return switch (converter.dictFor(cProfile.getCsType().getDType())) {
+      case STRING -> converter.convertIntToRaw(value, cProfile);
       case DOUBLE -> converter.convertIntToDouble(value, cProfile);
-      case STRING -> converter.convertRawToInt(value, cProfile);
-      default -> value;
+      case LONG -> converter.convertIntToLong(value, cProfile);
+      case NONE -> value;
     };
   }
 

@@ -79,20 +79,31 @@ public class StatisticsServiceImpl implements StatisticsService {
     }
 
     void add(SType sType) {
-      buffer[tail] = sType.getKey();
-      tail = (tail + 1) % capacity;
+      synchronized (this) {
+        buffer[tail] = sType.getKey();
+        tail = (tail + 1) % capacity;
 
-      if (count < capacity) {
-        count++;
-      } else {
-        head = (head + 1) % capacity;
+        if (count < capacity) {
+          count++;
+        } else {
+          head = (head + 1) % capacity;
+        }
       }
     }
 
     SType getLastAdded() {
-      if (count == 0) throw new IllegalStateException("Buffer is empty");
-      int lastIndex = (tail - 1 + capacity) % capacity;
-      return SType.values()[buffer[lastIndex] - 1];
+      synchronized (this) {
+        if (count == 0) throw new IllegalStateException("Buffer is empty");
+        int lastIndex = (tail - 1 + capacity) % capacity;
+        // P3: decode by key, not by enum ordinal
+        byte key = buffer[lastIndex];
+        for (SType sType : SType.values()) {
+          if (sType.getKey() == key) {
+            return sType;
+          }
+        }
+        throw new IllegalStateException("Unknown SType key: " + key);
+      }
     }
 
     boolean isEmpty() {

@@ -27,11 +27,11 @@ public class GenericDialect implements DatabaseDialect {
   public String getSelectClassStacked(GroupFunction groupFunction, CProfile cProfile) {
     String colName = cProfile.getColName();
     if (GroupFunction.COUNT.equals(groupFunction)) {
-      return "SELECT " + colName + ", COUNT(*) AS value ";
+      return "SELECT '" + colName + "', COUNT(*) AS value ";
     } else if (GroupFunction.SUM.equals(groupFunction)) {
-      return "SELECT " + colName + ", SUM(" + colName + ") AS value ";
+      return "SELECT '" + colName + "', SUM(" + colName + ") AS value ";
     } else if (GroupFunction.AVG.equals(groupFunction)) {
-      return "SELECT " + colName + ", AVG(" + colName + ") AS value ";
+      return "SELECT '" + colName + "', AVG(" + colName + ") AS value ";
     } else {
       throw new RuntimeException("Unsupported group function: " + groupFunction);
     }
@@ -98,8 +98,8 @@ public class GenericDialect implements DatabaseDialect {
         String joinOperator =
             compositeFilter.getOperator() == LogicalOperator.AND ? " AND " : " OR ";
         whereClause.append(String.join(joinOperator, conditions));
+        whereClause.append(")");
       }
-      whereClause.append(")");
     }
 
     return whereClause.toString();

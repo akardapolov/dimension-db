@@ -22,18 +22,28 @@ public final class PercentileUtil {
     return sorted.get(Math.max(0, index));
   }
 
+  /**
+   * Buckets are disjoint [cursor, cursor + bucketSize - 1] (millisecond grid),
+   * the last bucket ends exactly at {@code end}. begin == end yields a single bucket.
+   */
   public static List<long[]> buildBuckets(long begin, long end, long bucketSize) {
     List<long[]> buckets = new ArrayList<>();
+    if (end < begin) {
+      return buckets;
+    }
     if (bucketSize <= 0) {
       buckets.add(new long[]{begin, end});
       return buckets;
     }
 
     long cursor = begin;
-    while (cursor < end) {
-      long bucketEnd = Math.min(cursor + bucketSize, end);
+    while (cursor <= end) {
+      long bucketEnd = Math.min(cursor + bucketSize - 1, end);
       buckets.add(new long[]{cursor, bucketEnd});
-      cursor = bucketEnd;
+      if (bucketEnd >= end) {
+        break;
+      }
+      cursor = bucketEnd + 1;
     }
 
     return buckets;

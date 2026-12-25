@@ -46,6 +46,9 @@ public class StoreServiceImpl extends CommonServiceApi implements StoreService {
 
   private final ConcurrentHashMap<Byte, ConcurrentHashMap<Integer, LFUCache>> globalConversionCache = new ConcurrentHashMap<>();
 
+  /** Fallback batch size for putDataJdbcBatch when fBaseBatchSize is null or invalid. */
+  private static final int DEFAULT_BATCH_SIZE = 2000;
+
   // New unified storage manager
   private final StorageManager storageManager;
 
@@ -122,11 +125,15 @@ public class StoreServiceImpl extends CommonServiceApi implements StoreService {
           Object currObject = data.get(iC).get(iR);
 
           if (csType.isTimeStamp()) {
-            tStore.add(iC, iR, converter.getKeyValue(currObject, cProfile));
+            tStore.add(cProfile.getColId(), iR, converter.getKeyValue(currObject, cProfile));
           } else {
             uStore.add(cProfile, iR, currObject);
           }
         }
+      }
+
+      if (rowCount == 0 || tStore.size() == 0) {
+        return;
       }
 
       // Update SType statistic if table stats do not exist yet
@@ -134,17 +141,23 @@ public class StoreServiceImpl extends CommonServiceApi implements StoreService {
         uStore.analyzeAndConvertColumns(rowCount, colIdToProfile);
         colIdSTypeMap.clear();
         colIdSTypeMap.putAll(uStore.getStorageTypeMap());
+        persistStorageTypes(tableId, colIdSTypeMap);
       }
 
-      if (tStore.size() == 0) return;
       long blockId = tStore.getBlockId();
 
       // Store data using unified StorageManager
       storeDataLocal(tableId, blockId, compression, cProfiles, tStore, uStore, colIdSTypeMap);
 
-      // Full mode analysis after storing data
-      AtomicInteger iRow = new AtomicInteger(rowCount);
-      fullModeColumnAnalyze(tableId, cProfiles, uStore, iRow);
+      // Full mode analysis after storing data. The block is already stored (header last);
+      // a failure here must not fail the put AND must not make a retry put throw
+      // "Block already persisted" on the same blockId.
+      try {
+        AtomicInteger iRow = new AtomicInteger(rowCount);
+        fullModeColumnAnalyze(tableId, cProfiles, uStore, iRow);
+      } catch (RuntimeException e) {
+        log.warn("Column analysis failed, block is already stored: tableId={}", tableId, e);
+      }
 
     } catch (Exception e) {
       log.catching(e);
@@ -188,7 +201,7 @@ public class StoreServiceImpl extends CommonServiceApi implements StoreService {
           Object currObject = data.get(iC).get(iR);
 
           if (csType.isTimeStamp()) {
-            tStore.add(iC, iR, converter.getKeyValue(currObject, cProfile));
+            tStore.add(cProfile.getColId(), iR, converter.getKeyValue(currObject, cProfile));
           } else {
             uStore.add(cProfile, iR, currObject);
           }
@@ -253,7 +266,7 @@ public class StoreServiceImpl extends CommonServiceApi implements StoreService {
           Object currObject = resultSet.getObject(cProfile.getColIdSql());
 
           if (csType.isTimeStamp()) {
-            tStore.add(iC, iR, converter.getKeyValue(currObject, cProfile));
+            tStore.add(cProfile.getColId(), iR, converter.getKeyValue(currObject, cProfile));
           } else {
             uStore.add(cProfile, iR, currObject);
           }
@@ -265,6 +278,7 @@ public class StoreServiceImpl extends CommonServiceApi implements StoreService {
         uStore.analyzeAndConvertColumns(iRow.get(), colIdToProfile);
         colIdSTypeMap.clear();
         colIdSTypeMap.putAll(uStore.getStorageTypeMap());
+        persistStorageTypes(tableId, colIdSTypeMap);
       }
 
       if (tStore.size() == 0) return -1;
@@ -273,8 +287,11 @@ public class StoreServiceImpl extends CommonServiceApi implements StoreService {
       // Store data using unified StorageManager
       storeDataLocal(tableId, blockId, compression, cProfiles, tStore, uStore, colIdSTypeMap);
 
-      // Full mode analysis after storing data
-      fullModeColumnAnalyze(tableId, cProfiles, uStore, iRow);
+      try {
+        fullModeColumnAnalyze(tableId, cProfiles, uStore, iRow);
+      } catch (RuntimeException e) {
+        log.warn("Column analysis failed, block is already stored: tableId={}", tableId, e);
+      }
 
       return tStore.getTail();
     } catch (SQLException e) {
@@ -404,7 +421,7 @@ public class StoreServiceImpl extends CommonServiceApi implements StoreService {
           Object currObject = resultSet.getObject(cProfile.getColIdSql());
 
           if (csType.isTimeStamp()) {
-            tStore.add(iC, iR, converter.getKeyValue(currObject, cProfile));
+            tStore.add(cProfile.getColId(), iR, converter.getKeyValue(currObject, cProfile));
           } else {
             uStore.add(cProfile, iR, currObject);
           }
@@ -445,19 +462,21 @@ public class StoreServiceImpl extends CommonServiceApi implements StoreService {
         .writeRegistry(storageManager.getWriteRegistry())
         .build();
 
-    storeMetadataLocal(tableId, blockId, cProfiles, colIdSTypeMap);
+    Map<Integer, SType> actualSTypeMap = uStore.getStorageTypeMap();
 
     storeTStore(tableId, blockId, compression, tStore);
 
     Map<CProfile, SType> profileStorageMap = new HashMap<>();
     for (CProfile profile : cProfiles) {
       if (!profile.getCsType().isTimeStamp()) {
-        SType sType = colIdSTypeMap.get(profile.getColId());
+        SType sType = actualSTypeMap.get(profile.getColId());
         profileStorageMap.put(profile, sType);
       }
     }
 
     storageManager.writeAllData(context, uStore, profileStorageMap);
+
+    storeMetadataLocal(tableId, blockId, cProfiles, actualSTypeMap);
   }
 
   private void storeMetadataLocal(byte tableId,
@@ -517,6 +536,7 @@ public class StoreServiceImpl extends CommonServiceApi implements StoreService {
     boolean compression = metaModelApi.getTableCompression(tableName);
     List<CProfile> cProfiles = metaModelApi.getCProfiles(tableName);
     int colCount = cProfiles.size();
+    int base = fBaseBatchSize != null && fBaseBatchSize > 0 ? fBaseBatchSize : DEFAULT_BATCH_SIZE;
 
     // Initialize storage type map once
     Map<Integer, SType> colIdSTypeMap = new HashMap<>();
@@ -540,7 +560,7 @@ public class StoreServiceImpl extends CommonServiceApi implements StoreService {
       AtomicInteger totalRowCounter = new AtomicInteger(0);
 
       // Use arrays to hold references (same approach as putDataJdbcBatchGlobal)
-      TStore[] currentTStoreRef = {new TStore(fBaseBatchSize, cProfiles)};
+      TStore[] currentTStoreRef = {new TStore(base, cProfiles)};
       UStore[] currentUStoreRef = {new UStore(converter, tableCache)};
 
       // Initialize columns once
@@ -559,20 +579,20 @@ public class StoreServiceImpl extends CommonServiceApi implements StoreService {
           Object currObject = resultSet.getObject(cProfile.getColIdSql());
 
           if (csType.isTimeStamp()) {
-            currentTStoreRef[0].add(iC, batchRow, converter.getKeyValue(currObject, cProfile));
+            currentTStoreRef[0].add(cProfile.getColId(), batchRow, converter.getKeyValue(currObject, cProfile));
           } else {
             currentUStoreRef[0].add(cProfile, batchRow, currObject);
           }
         }
 
         // Process batch immediately when size is reached
-        if (batchRowCounter.get() >= fBaseBatchSize) {
+        if (batchRowCounter.get() >= base) {
           processBatchLocal(tableId, compression, cProfiles, currentTStoreRef[0], currentUStoreRef[0],
                             colIdSTypeMap, colIdToProfile, batchRowCounter.get(), isStatByTableExist);
 
           // Reset for next batch using array references
           batchRowCounter.set(0);
-          currentTStoreRef[0] = new TStore(fBaseBatchSize, cProfiles);
+          currentTStoreRef[0] = new TStore(base, cProfiles);
           currentUStoreRef[0] = new UStore(converter, tableCache);
 
           // Reinitialize columns for new UStore
@@ -608,6 +628,7 @@ public class StoreServiceImpl extends CommonServiceApi implements StoreService {
     boolean compression = metaModelApi.getTableCompression(tableName);
     List<CProfile> cProfiles = metaModelApi.getCProfiles(tableName);
     int colCount = cProfiles.size();
+    int base = fBaseBatchSize != null && fBaseBatchSize > 0 ? fBaseBatchSize : DEFAULT_BATCH_SIZE; // N10: null/invalid-safe
 
     Map<Integer, SType> colIdSTypeMap = new HashMap<>();
     cProfiles.stream()
@@ -642,13 +663,13 @@ public class StoreServiceImpl extends CommonServiceApi implements StoreService {
           Object currObject = resultSet.getObject(cProfile.getColIdSql());
 
           if (csType.isTimeStamp()) {
-            currentTStoreRef[0].add(iC, batchRow, converter.getKeyValue(currObject, cProfile));
+            currentTStoreRef[0].add(cProfile.getColId(), batchRow, converter.getKeyValue(currObject, cProfile));
           } else {
             currentUStoreRef[0].add(cProfile, batchRow, currObject);
           }
         }
 
-        if (batchRowCounter.get() >= fBaseBatchSize) {
+        if (batchRowCounter.get() >= base) {
           processBatchGlobal(tableId, compression, cProfiles, currentTStoreRef[0], currentUStoreRef[0],
                              colIdSTypeMap, batchRowCounter.get());
 
@@ -690,20 +711,34 @@ public class StoreServiceImpl extends CommonServiceApi implements StoreService {
         uStore.analyzeAndConvertColumns(rowCount, colIdToProfile);
         colIdSTypeMap.clear();
         colIdSTypeMap.putAll(uStore.getStorageTypeMap());
+        persistStorageTypes(tableId, colIdSTypeMap);
       }
 
       long blockId = tStore.getBlockId();
 
       storeDataLocal(tableId, blockId, compression, cProfiles, tStore, uStore, colIdSTypeMap);
 
-      AtomicInteger iRow = new AtomicInteger(rowCount);
-      fullModeColumnAnalyze(tableId, cProfiles, uStore, iRow);
+      try {
+        AtomicInteger iRow = new AtomicInteger(rowCount);
+        fullModeColumnAnalyze(tableId, cProfiles, uStore, iRow);
+      } catch (RuntimeException e) {
+        log.warn("Column analysis failed, block is already stored: tableId={}", tableId, e);
+      }
 
       log.info("Processed batch with {} rows, blockId: {}", rowCount, blockId);
 
     } catch (Exception e) {
       log.catching(e);
       throw new RuntimeException(e);
+    }
+  }
+
+  /** Persist actual storage types for all columns of the table. */
+  private void persistStorageTypes(byte tableId, Map<Integer, SType> colIdSTypeMap) {
+    if (statisticsService instanceof StatisticsServiceImpl impl) {
+      colIdSTypeMap.forEach((colId, sType) -> impl.updateSType(tableId, colId, sType));
+    } else {
+      log.warn("StatisticsService does not support updateSType: {}", statisticsService.getClass().getName());
     }
   }
 

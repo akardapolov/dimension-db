@@ -43,7 +43,7 @@ public class RawFirebirdImpl extends QueryJdbcApi implements RawDAO {
     super(basicDataSource);
     this.metaModelApi = metaModelApi;
     this.databaseDialect = new FirebirdDialect();
-    this.primaryIndex = new HashMap<>();
+    this.primaryIndex = new java.util.concurrent.ConcurrentHashMap<>();
   }
 
   @Override

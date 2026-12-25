@@ -38,7 +38,7 @@ public class RawJdbcImpl extends QueryJdbcApi implements RawDAO {
     super(basicDataSource);
     this.metaModelApi = metaModelApi;
     this.databaseDialect = databaseDialect;
-    this.primaryIndex = new HashMap<>();
+    this.primaryIndex = new java.util.concurrent.ConcurrentHashMap<>();
   }
 
   @Override

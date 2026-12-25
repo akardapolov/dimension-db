@@ -25,8 +25,33 @@ public class HistogramBdbImpl extends QueryBdbApi implements HistogramDAO {
                   long blockId,
                   int colId,
                   int[][] data) {
-    this.primaryIndex.put(new HColumn(ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build(),
-                                      CompressType.NONE, data, null, null));
+    putColumn(new HColumn(ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build(),
+                          CompressType.NONE, data, null, null));
+  }
+
+  private void putColumn(HColumn hColumn) {
+    ColumnKey key = hColumn.getColumnKey();
+    HColumn existing = this.primaryIndex.get(key);
+    if (existing != null) {
+      if (!histogramColumnEquals(existing, hColumn)) {
+        throw new IllegalStateException(
+            "Histogram block already exists with different data: tableId=" + key.getTableId()
+                + ", blockId=" + key.getBlockId() + ", colId=" + key.getColId());
+      }
+      return;
+    }
+    if (!this.primaryIndex.putNoOverwrite(hColumn)) {
+      throw new IllegalStateException(
+          "Histogram block already exists: tableId=" + key.getTableId()
+              + ", blockId=" + key.getBlockId() + ", colId=" + key.getColId());
+    }
+  }
+
+  private static boolean histogramColumnEquals(HColumn a, HColumn b) {
+    return a.getCompressionType() == b.getCompressionType()
+        && java.util.Arrays.deepEquals(a.getData(), b.getData())
+        && java.util.Arrays.equals(a.getKeysCompressed(), b.getKeysCompressed())
+        && java.util.Arrays.equals(a.getValuesCompressed(), b.getValuesCompressed());
   }
 
   @Override
@@ -35,7 +60,7 @@ public class HistogramBdbImpl extends QueryBdbApi implements HistogramDAO {
                             int colId,
                             int[][] data) {
     try {
-      this.primaryIndex.put(new HColumn(ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build(),
+      putColumn(new HColumn(ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build(),
                                         CompressType.INT, null, Snappy.compress(data[0]), Snappy.compress(data[1])));
     } catch (IOException e) {
       log.catching(e);
@@ -50,7 +75,7 @@ public class HistogramBdbImpl extends QueryBdbApi implements HistogramDAO {
                                       int[] keys,
                                       int[] values) {
     try {
-      this.primaryIndex.put(new HColumn(ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build(),
+      putColumn(new HColumn(ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build(),
                                         CompressType.INT, null, Snappy.compress(keys), Snappy.compress(values)));
     } catch (IOException e) {
       log.catching(e);
@@ -65,8 +90,8 @@ public class HistogramBdbImpl extends QueryBdbApi implements HistogramDAO {
     HColumn hColumn = this.primaryIndex.get(ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build());
 
     if (hColumn == null) {
-      log.info("No data found for t::b::c -> " + tableId + "::" + blockId + "::" + colId);
-      return new int[0][0];
+      throw new IllegalStateException(
+          "No histogram block found for t::b::c -> " + tableId + "::" + blockId + "::" + colId);
     }
 
     if (isNotBlockCompressed(hColumn)) {
@@ -82,9 +107,9 @@ public class HistogramBdbImpl extends QueryBdbApi implements HistogramDAO {
 
       return data;
     } catch (Exception e) {
-      log.catching(e);
+      throw new IllegalStateException(
+          "Failed to read histogram block for t::b::c -> "
+              + tableId + "::" + blockId + "::" + colId, e);
     }
-
-    return new int[0][0];
   }
 }

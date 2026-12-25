@@ -28,10 +28,18 @@ public class TStore extends CommonServiceApi {
     fillTimestampMap(cProfiles, mapping);
   }
 
-  public void add(int iC,
+  /**
+   * The mapping is keyed by colId (see fillTimestampMap), so the column
+   * is addressed by colId, not by its position in the cProfiles list.
+   */
+  public void add(int colId,
                   int iR,
                   long key) {
-    this.rawData.get(mapping.get(iC)).add(iR, key);
+    Integer slot = mapping.get(colId);
+    if (slot == null) {
+      throw new IllegalArgumentException("Column is not a timestamp column: colId=" + colId);
+    }
+    this.rawData.get(slot).add(iR, key);
   }
 
   public int size() {

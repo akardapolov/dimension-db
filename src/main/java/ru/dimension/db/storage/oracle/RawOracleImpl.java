@@ -41,7 +41,7 @@ public class RawOracleImpl extends QueryJdbcApi implements RawDAO {
     this.metaModelApi = metaModelApi;
 
     this.databaseDialect = new OracleDialect();
-    this.primaryIndex = new HashMap<>();
+    this.primaryIndex = new java.util.concurrent.ConcurrentHashMap<>();
   }
 
   @Override

@@ -35,11 +35,11 @@ import ru.dimension.db.storage.helper.ClickHouseHelper;
 @Log4j2
 public class Mapper {
 
-  public static int INT_NULL = Integer.MIN_VALUE;
-  public static long LONG_NULL = Long.MIN_VALUE;
-  public static float FLOAT_NULL = Float.MIN_VALUE;
-  public static double DOUBLE_NULL = Double.MIN_VALUE;
-  public static String STRING_NULL = "";
+  public static final int INT_NULL = Integer.MIN_VALUE;
+  public static final long LONG_NULL = Long.MIN_VALUE;
+  public static final float FLOAT_NULL = Float.MIN_VALUE;
+  public static final double DOUBLE_NULL = Double.MIN_VALUE;
+  public static final String STRING_NULL = "";
 
   private static final String DATETIME_FORMAT = "yyyy-MM-dd HH:mm:ss";
   private static final TimeZone UTC_ZONE = TimeZone.getTimeZone("UTC");
@@ -65,14 +65,15 @@ public class Mapper {
     DataType dataType = isDBType(cProfile);
     return switch (dataType) {
       case UINT8, UINT16, INT16, INT2, INT4, INT8, INT32,
-           NUMBER, INTEGER, SMALLINT, INT, BIGINT, BIT, TIME, TIMETZ, TINYINT ->
+           INTEGER, SMALLINT, INT, BIT, TIME, TIMETZ, TINYINT ->
           CType.INT;
       case OID, DATE, TIMESTAMP, TIMESTAMPTZ, DATETIME, DATETIME2, SMALLDATETIME,
            UINT32, UINT64, INT64, INT128, INT256,
-           SERIAL, SMALLSERIAL, BIGSERIAL, LONG ->
+           SERIAL, SMALLSERIAL, BIGSERIAL, LONG, BIGINT ->
           CType.LONG;
       case FLOAT4, FLOAT32, REAL -> CType.FLOAT;
-      case FLOAT64, NUMERIC, FLOAT, FLOAT8, MONEY, SMALLMONEY, DECIMAL, DOUBLE, DOUBLE_PRECISION -> CType.DOUBLE;
+      case FLOAT64, NUMERIC, FLOAT, FLOAT8, MONEY, SMALLMONEY, DECIMAL, DOUBLE,
+           DOUBLE_PRECISION, NUMBER -> CType.DOUBLE;
       default -> CType.STRING;
     };
   }
@@ -157,9 +158,14 @@ public class Mapper {
         }
         return (Integer) obj;
       case BIT:
+      case BOOL:
         if (obj instanceof Boolean b) {
           return b ? 1 : 0;
         }
+        if (obj instanceof Number n) {
+          return n.intValue() != 0 ? 1 : 0;
+        }
+        return INT_NULL;
       default:
         return INT_NULL;
     }
@@ -206,7 +212,7 @@ public class Mapper {
         } else if (obj instanceof Instant instant) {
           return instant.toEpochMilli();
         } else if (obj instanceof LocalDateTime localDateTime) {
-          return localDateTime.atZone(ZoneOffset.UTC).toInstant().toEpochMilli();
+          return localDateTime.atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli();
         } else if (obj instanceof LocalDate localDate) {
           return localDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
         } else if (obj instanceof Date date) {
@@ -285,18 +291,9 @@ public class Mapper {
       case FLOAT32:
       case FLOAT4:
       case REAL:
-        switch (obj) {
-          case Float f -> {
-            return f;
-          }
-          case Double d -> {
-            return d.floatValue();
-          }
-          case Number n -> {
-            return n.floatValue();
-          }
-          default -> {
-          }
+      case FLOAT:
+        if (obj instanceof Number n) {
+          return n.floatValue();
         }
         log.warn("convertRawToFloat: unexpected type {} for column {}, returning FLOAT_NULL",
                  obj.getClass().getName(), cProfile.getColName());
@@ -317,7 +314,7 @@ public class Mapper {
       case FLOAT8:
       case DOUBLE:
       case DOUBLE_PRECISION:
-        return (Double) obj;
+        return ((Number) obj).doubleValue();
       case MONEY:
       case FLOAT:
       case DECIMAL:
@@ -328,7 +325,7 @@ public class Mapper {
         } else if (obj instanceof Float fl) {
           return fl.doubleValue();
         } else {
-          return (Double) obj;
+          return ((Number) obj).doubleValue();
         }
       default:
         return DOUBLE_NULL;
@@ -385,8 +382,8 @@ public class Mapper {
       case INT4:
       case INT8:
       case TINYINT:
-        Integer intVal = (Integer) obj;
-        return valueOf(intVal);
+        Number intVal = (Number) obj;
+        return valueOf(intVal.intValue());
       case FLOAT4:
       case REAL:
       case FLOAT8:
@@ -400,11 +397,10 @@ public class Mapper {
       case FLOAT64:
       case DOUBLE:
       case DOUBLE_PRECISION:
-        Double d = (Double) obj;
-        return valueOf(d);
+        Number dbl = (Number) obj;
+        return valueOf(dbl.doubleValue());
       case NUMBER:
-        BigDecimal bgDec = (BigDecimal) obj;
-        return valueOf(bgDec);
+        return valueOf(obj);
       case NCLOB:
       case CLOB:
         Clob clobVal = (Clob) obj;
@@ -438,7 +434,7 @@ public class Mapper {
       case JSONB, POINT, INTERVAL, TIMESTAMPTZ, TIMESTAMP:
         return obj.toString();
       default:
-        return STRING_NULL;
+        return String.valueOf(obj);
     }
   }
 

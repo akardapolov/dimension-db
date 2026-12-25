@@ -1,4 +1,3 @@
-// MapArrayUtil.java remains unchanged
 package ru.dimension.db.util;
 
 import java.util.Arrays;
@@ -19,7 +18,10 @@ public class MapArrayUtil {
       case short[] shortArray -> Arrays.toString(shortArray);
       case byte[] byteArray -> Arrays.toString(byteArray);
       case double[] doubleArray -> Arrays.toString(doubleArray);
-      case String[] stringArray -> Arrays.toString(stringArray);
+      case float[] floatArray -> Arrays.toString(floatArray);
+      case boolean[] booleanArray -> Arrays.toString(booleanArray);
+      case char[] charArray -> Arrays.toString(charArray);
+      case Object[] objectArray -> Arrays.toString(objectArray);
       case null, default -> throw new IllegalArgumentException("Object is not an array of a supported type.");
     };
   }
@@ -71,9 +73,17 @@ public class MapArrayUtil {
 
   public static String[] parseStringToTypedArray(String input,
                                                  String d) {
-    String dsv = input.replace("[", "").replace("]", "");
+    String stripped = input.strip();
+    if (stripped.isEmpty() || stripped.equals("[]")) {
+      return new String[0];
+    }
 
-    return dsv.split(d);
+    String dsv = input.replace("[", "").replace("]", "");
+    if (dsv.isEmpty()) {
+      return new String[0];
+    }
+
+    return dsv.split(d, -1);
   }
 
   public static String mapToJson(Map<?, ?> map) {

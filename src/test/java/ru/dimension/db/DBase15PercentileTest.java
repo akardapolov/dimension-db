@@ -158,8 +158,8 @@ public class DBase15PercentileTest extends AbstractDirectTest {
     assertNotNull(percentile);
     assertTrue(percentile.containsKey("A"));
     assertTrue(percentile.containsKey("B"));
-    assertEquals(1.0, percentile.get("A"));
-    assertEquals(1.0, percentile.get("B"));
+    assertEquals(0.0, percentile.get("A"));
+    assertEquals(0.0, percentile.get("B"));
   }
 
   @Test
@@ -174,11 +174,11 @@ public class DBase15PercentileTest extends AbstractDirectTest {
                                                    rangeBegin, rangeEnd);
 
     assertTrue(result.stream()
-                   .anyMatch(c -> !c.getKeyCount().isEmpty()),
-               "Expected fallback to populate keyCount when buckets < 5");
+                   .anyMatch(c -> !c.getKeyPercentile().isEmpty()),
+               "Expected fallback to populate keyPercentile when buckets < 5");
     assertTrue(result.stream()
-                   .allMatch(c -> c.getKeyPercentile() == null || c.getKeyPercentile().isEmpty()),
-               "Expected keyPercentile to remain empty in fallback path");
+                   .allMatch(c -> c.getKeyCount() == null || c.getKeyCount().isEmpty()),
+               "Expected keyCount to remain empty in fallback path");
   }
 
   @Test
