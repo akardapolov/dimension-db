@@ -41,24 +41,29 @@ public class StatisticsServiceImpl implements StatisticsService {
 
     return history.getLastAdded();
   }
+  @Override
   public Integer getLastAnalyzedColId(byte tableId) {
     return lastAnalyzedColIdMap.get(tableId);
   }
 
+  @Override
   public void setLastAnalyzedColId(byte tableId, int colId) {
     lastAnalyzedColIdMap.put(tableId, colId);
   }
 
+  @Override
   public void updateSType(byte tableId, int colId, SType sType) {
     stats.computeIfAbsent(tableId, k -> new ConcurrentHashMap<>())
         .computeIfAbsent(colId, k -> new STypeCircularBuffer(HISTORY_SIZE))
         .add(sType);
   }
 
+  @Override
   public boolean isFullPassDone(byte tableId) {
     return fullPassDoneMap.getOrDefault(tableId, false);
   }
 
+  @Override
   public void setFullPassDone(byte tableId) {
     fullPassDoneMap.put(tableId, true);
   }

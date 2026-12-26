@@ -16,6 +16,14 @@ import ru.dimension.db.model.filter.LogicalOperator;
 
 public class GenericDialect implements DatabaseDialect {
 
+  /**
+    * Literal escaping for the generic RDBMS family. Backslashes are doubled as well because
+    * MySQL (served by this dialect) treats {@code \' } as an escaped quote inside literals.
+    */
+  private static String escapeLiteral(String value) {
+    return value.replace("\\", "\\\\").replace("'", "''");
+  }
+
   @Override
   public String getSelectClassGantt(CProfile firstCProfile, CProfile secondCProfile) {
     String firstColName = firstCProfile.getColName();
@@ -159,10 +167,10 @@ public class GenericDialect implements DatabaseDialect {
         if (CompareFunction.CONTAIN.equals(compareFunction)) {
           formattedValue = "%" + formattedValue.toLowerCase() + "%";
           condition = "LOWER(" + columnName + ") LIKE '"
-              + formattedValue.replace("'", "''") + "'";
+              + escapeLiteral(formattedValue) + "'";
         } else {
           condition = columnName + " = '"
-              + formattedValue.replace("'", "''") + "'";
+              + escapeLiteral(formattedValue) + "'";
         }
       }
       if (filterClause.length() > 0) {

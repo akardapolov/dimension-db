@@ -97,8 +97,11 @@ public class ConverterBug7Test {
     CProfile p = profile(DataType.TIME, CType.INT, "TIME");
     Time t = Time.valueOf("12:30:00");
     int id = converter.convertRawToInt(t, p);
-    assertEquals((int) t.getTime(), id);
-    assertEquals(String.valueOf((int) t.getTime()), converter.convertIntToRaw(id, p));
+    // millis since local midnight (not epoch millis of 1970-01-01 in the local zone)
+    int expected = (int) (t.toLocalTime().toNanoOfDay() / 1_000_000L);
+    assertEquals(12 * 3_600_000 + 30 * 60_000, expected);
+    assertEquals(expected, id);
+    assertEquals(String.valueOf(expected), converter.convertIntToRaw(id, p));
   }
 
   @Test
@@ -200,13 +203,55 @@ public class ConverterBug7Test {
 
   @Test
   public void convertRawToFloatAcceptsAnyFloatDType() {
-    ru.dimension.db.service.mapping.Mapper mapper = new ru.dimension.db.service.mapping.Mapper();
-    assertEquals(0.5f, mapper.convertRawToFloat(0.5f,
+    assertEquals(0.5f, ru.dimension.db.service.mapping.Mapper.convertRawToFloat(0.5f,
         profile(DataType.FLOAT, null, "FLOAT")), 1e-6);
-    assertEquals(0.5f, mapper.convertRawToFloat(0.5d,
+    assertEquals(0.5f, ru.dimension.db.service.mapping.Mapper.convertRawToFloat(0.5d,
         profile(DataType.FLOAT, null, "FLOAT")), 1e-6);
-    assertEquals(0.5f, mapper.convertRawToFloat(new java.math.BigDecimal("0.5"),
+    assertEquals(0.5f, ru.dimension.db.service.mapping.Mapper.convertRawToFloat(new java.math.BigDecimal("0.5"),
         profile(DataType.FLOAT, null, "FLOAT")), 1e-6);
+  }
+
+  @Test
+  public void everyDataTypeIsMappedExplicitly() {
+    for (DataType dType : DataType.values()) {
+      org.junit.jupiter.api.Assertions.assertNotNull(converter.dictFor(dType), dType.name());
+      ru.dimension.db.service.mapping.Mapper.isDBType(profile(dType, null, dType.getValue()));
+    }
+  }
+
+  @Test
+  public void keyValueFailsLoudlyInsteadOfReturningZero() {
+    CProfile bigint = profile(DataType.BIGINT, CType.LONG, "BIGINT");
+    assertEquals(123456789012L, converter.getKeyValue(123456789012L, bigint));
+    assertEquals(7L, converter.getKeyValue(java.math.BigDecimal.valueOf(7), bigint));
+    org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+        () -> converter.getKeyValue("not-a-number", bigint));
+    org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+        () -> converter.getKeyValue(null, bigint));
+  }
+
+  @Test
+  public void unsignedLongIsPrintedWithoutSign() {
+    CProfile uint64 = profile(DataType.UINT64, CType.LONG, "UINT64");
+    int id = converter.convertRawToInt(-1L, uint64);
+    assertEquals(-1L, converter.convertIntToLong(id, uint64));
+    assertEquals("18446744073709551615", converter.convertIntToRaw(id, uint64));
+  }
+
+  @Test
+  public void floatColumnUsesFloatNullSentinel() {
+    CProfile rawFloat = profile(DataType.FLOAT32, CType.FLOAT, "FLOAT32");
+    assertEquals(ru.dimension.db.service.mapping.Mapper.FLOAT_NULL,
+        converter.convertIntToDouble(ru.dimension.db.service.mapping.Mapper.INT_NULL, rawFloat));
+  }
+
+  @Test
+  public void binaryValuesAreNotDecodedAsUtf8() {
+    CProfile bytea = profile(DataType.BYTEA, CType.STRING, "BYTEA");
+    int idA = converter.convertRawToInt(new byte[]{(byte) 0xFF, (byte) 0xFE}, bytea);
+    int idB = converter.convertRawToInt(new byte[]{(byte) 0xFF, (byte) 0xFD}, bytea);
+    org.junit.jupiter.api.Assertions.assertNotEquals(idA, idB);
+    assertEquals("//4=", converter.convertIntToRaw(idA, bytea));
   }
 
   @Test

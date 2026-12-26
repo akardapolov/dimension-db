@@ -18,6 +18,11 @@ import ru.dimension.db.model.profile.CProfile;
 public class MsSqlDialect implements DatabaseDialect {
 
   @Override
+  public boolean limitClauseRequiresOrderBy() {
+    return true;
+  }
+
+  @Override
   public String getSelectClassGantt(CProfile firstCProfile,
                                     CProfile secondCProfile) {
     String firstColName = firstCProfile.getColName().toLowerCase();

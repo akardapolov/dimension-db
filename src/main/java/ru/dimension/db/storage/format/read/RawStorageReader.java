@@ -45,10 +45,7 @@ public class RawStorageReader implements StorageReader {
                                           long blockId,
                                           CProfile cProfile) {
     int colId = cProfile.getColId();
-    CType cType = Mapper.isCType(cProfile);
-    if (cType == CType.DOUBLE && cProfile.getCsType().getCType() == CType.FLOAT) {
-      cType = CType.FLOAT;
-    }
+    CType cType = Mapper.storedCType(cProfile);
     switch (cType) {
       case INT -> {
         int[] intVals = rawDAO.getRawInt(tableId, blockId, colId);
@@ -66,6 +63,8 @@ public class RawStorageReader implements StorageReader {
             resL[i] = "";
           } else if (isDateTimeType(cProfile.getCsType().getDType())) {
             resL[i] = getDateForLongShorted(longVals[i]);
+          } else if (DataType.UINT64.equals(cProfile.getCsType().getDType())) {
+            resL[i] = Long.toUnsignedString(longVals[i]);
           } else {
             resL[i] = String.valueOf(longVals[i]);
           }
@@ -98,7 +97,7 @@ public class RawStorageReader implements StorageReader {
       }
       default -> {
         throw new IllegalArgumentException(
-            "Unsupported CType for RAW read: " + Mapper.isCType(cProfile) + " (" + cProfile.getColDbTypeName() + ")");
+            "Unsupported CType for RAW read: " + Mapper.storedCType(cProfile) + " (" + cProfile.getColDbTypeName() + ")");
       }
     }
   }
@@ -108,10 +107,7 @@ public class RawStorageReader implements StorageReader {
                                              long blockId,
                                              CProfile cProfile) {
     int colId = cProfile.getColId();
-    CType cType = Mapper.isCType(cProfile);
-    if (cType == CType.DOUBLE && cProfile.getCsType().getCType() == CType.FLOAT) {
-      cType = CType.FLOAT;
-    }
+    CType cType = Mapper.storedCType(cProfile);
     switch (cType) {
       case INT -> {
         int[] vals = rawDAO.getRawInt(tableId, blockId, colId);

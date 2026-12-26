@@ -18,6 +18,17 @@ import ru.dimension.db.model.profile.CProfile;
 public class OracleDialect implements DatabaseDialect {
 
   @Override
+  public boolean limitClauseRequiresOrderBy() {
+    return true;
+  }
+
+  @Override
+  public String getOrderByForOffset() {
+    // a scalar subquery is not allowed in ORDER BY on Oracle; the first column is always there
+    return " ORDER BY 1 ";
+  }
+
+  @Override
   public String getSelectClassGantt(CProfile firstCProfile,
                                     CProfile secondCProfile) {
     String firstColName = firstCProfile.getColName().toLowerCase();

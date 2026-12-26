@@ -37,10 +37,7 @@ public class RawStorageWriter implements StorageWriter {
     long blockId = context.getBlockId();
     boolean compression = context.isCompressionEnabled();
 
-    CType cType = Mapper.isCType(cProfile);
-    if (cType == CType.DOUBLE && cProfile.getCsType().getCType() == CType.FLOAT) {
-      cType = CType.FLOAT;
-    }
+    CType cType = Mapper.storedCType(cProfile);
 
     try {
       if (compression) {

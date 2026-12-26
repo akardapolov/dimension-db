@@ -48,12 +48,12 @@ import ru.dimension.db.util.MapArrayUtil;
 public abstract class CommonServiceApi {
 
   public Predicate<CProfile> isNotTimestamp = Predicate.not(f -> f.getCsType().isTimeStamp());
-  public Predicate<CProfile> isRaw = Predicate.not(f -> f.getCsType().getSType() != SType.RAW);
-  public Predicate<CProfile> isInt = Predicate.not(f -> Mapper.isCType(f) != CType.INT);
-  public Predicate<CProfile> isLong = Predicate.not(f -> Mapper.isCType(f) != CType.LONG);
-  public Predicate<CProfile> isFloat = Predicate.not(f -> Mapper.isCType(f) != CType.FLOAT);
-  public Predicate<CProfile> isDouble = Predicate.not(f -> Mapper.isCType(f) != CType.DOUBLE);
-  public Predicate<CProfile> isString = Predicate.not(f -> Mapper.isCType(f) != CType.STRING);
+  public Predicate<CProfile> isRaw = f -> f.getCsType().getSType() == SType.RAW;
+  public Predicate<CProfile> isInt = Predicate.not(f -> Mapper.storedCType(f) != CType.INT);
+  public Predicate<CProfile> isLong = Predicate.not(f -> Mapper.storedCType(f) != CType.LONG);
+  public Predicate<CProfile> isFloat = Predicate.not(f -> Mapper.storedCType(f) != CType.FLOAT);
+  public Predicate<CProfile> isDouble = Predicate.not(f -> Mapper.storedCType(f) != CType.DOUBLE);
+  public Predicate<CProfile> isString = Predicate.not(f -> Mapper.storedCType(f) != CType.STRING);
 
   public static <T> List<List<T>> transpose(List<List<T>> table) {
     if (table.isEmpty()) {
@@ -254,6 +254,8 @@ public abstract class CommonServiceApi {
             resL[i] = "";
           } else if (isDateTimeType(cProfile.getCsType().getDType())) {
             resL[i] = getDateForLongShorted(longVals[i]);
+          } else if (DataType.UINT64.equals(cProfile.getCsType().getDType())) {
+            resL[i] = Long.toUnsignedString(longVals[i]);
           } else {
             resL[i] = String.valueOf(longVals[i]);
           }
@@ -809,41 +811,8 @@ public abstract class CommonServiceApi {
     return bs;
   }
 
-  private String formatFloatingPoint(String value, CType cType) {
-    if (cType != CType.FLOAT && cType != CType.DOUBLE) return value;
-    try {
-      double num = Double.parseDouble(value);
-      return String.format("%.1f", num).replace(",", ".");
-    } catch (NumberFormatException e) {
-      return value;
-    }
-  }
-
   protected boolean checkSTypeILocal(SType first, SType second, SType firstCompare, SType secondCompare) {
     return first.equals(firstCompare) && second.equals(secondCompare);
-  }
-
-  protected boolean evaluateRowFilter(CompositeFilter filter, int rowIndex, Map<CProfile, String[]> filterValuesMap) {
-    if (filter == null || filter.getConditions().isEmpty()) {
-      return true;
-    }
-
-    List<Boolean> results = new ArrayList<>();
-    for (FilterCondition condition : filter.getConditions()) {
-      String[] values = filterValuesMap.get(condition.getCProfile());
-      if (values == null || rowIndex >= values.length) {
-        results.add(false);
-        continue;
-      }
-      String rawValue = values[rowIndex];
-      results.add(valueMatchesCondition(rawValue, condition));
-    }
-
-    if (filter.getOperator() == LogicalOperator.AND) {
-      return results.stream().allMatch(Boolean::booleanValue);
-    } else {
-      return results.stream().anyMatch(Boolean::booleanValue);
-    }
   }
 
   protected boolean valueMatchesCondition(String rawValue, FilterCondition condition) {

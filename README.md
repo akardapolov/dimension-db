@@ -592,6 +592,7 @@ Table 6. List of APIs for working with the Dimension DB database of the DStore i
 | 8  | putDataJdbcBatch        | Write    | Batch save from JDBC ResultSet               | String tableName, ResultSet resultSet, Integer batchSize                                                                          | void                      |
 | 9  | getBlockKeyTailList     | Read     | Get blocks with keys and ranges              | String tableName, long begin, long end                                                                                            | List<BlockKeyTail>        |
 | 10 | getStacked              | Read     | Get aggregated data                          | String tableName, CProfile cProfile, GroupFunction groupFunction, CompositeFilter compositeFilter, long begin, long end           | List<StackedColumn>       |
+| 10a | getStacked             | Read     | Get aggregated data with percentile          | String tableName, CProfile cProfile, GroupFunction groupFunction, PercentileFunction percentileFunction, GranularityFunction granularityFunction, CompositeFilter compositeFilter, long begin, long end | List<StackedColumn>       |
 | 11 | getGanttCount           | Read     | Two-level COUNT grouping                     | String tableName, CProfile firstGrpBy, CProfile secondGrpBy, CompositeFilter compositeFilter, long begin, long end                | List<GanttColumnCount>    |
 | 12 | getGanttCount           | Read     | Two-level COUNT grouping (multithreaded)     | String tableName, CProfile firstGrpBy, CProfile secondGrpBy, CompositeFilter compositeFilter, int batchSize, long begin, long end | List<GanttColumnCount>    |
 | 13 | getGanttSum             | Read     | Two-level SUM grouping                       | String tableName, CProfile firstGrpBy, CProfile secondGrpBy, CompositeFilter compositeFilter, long begin, long end                | List<GanttColumnSum>      |
@@ -813,6 +814,23 @@ Table 21. StackedColumn class for get data aggregates from stacked API
 | keyCount      | Map<String, Integer> | Empty map     | Key-value structure for storing the number of occurrences of each indicator in the cProfile table column data when calling the Stacked API (for numeric and symbolic data types) |
 | keySum        | Map<String, Double>  | Empty map     | Key-value structure for storing the sum of values for each key (only for numeric data types)                                                                                     |
 | keyAvg        | Map<String, Double>  | Empty map     | Key-value structure for storing the average value for each key (only for numeric data types)                                                                                     |
+| keyPercentile | Map<String, Double>  | Empty map     | Key-value structure for storing the percentile (nearest-rank) per key when calling the Stacked API with a PercentileFunction. For COUNT it is the percentile of the key's per-bucket counts (a bucket without the key counts as 0); for SUM/AVG it is the percentile of the raw column values of the range. When fewer than 5 buckets contain data no percentile is computed: a single column [begin, end] is returned with keyCount (totals per key) and an empty keyPercentile |
+
+Percentile overload of the Stacked API:
+
+```java
+// P90 of the per-minute COUNT of every key of the column over the range
+List<StackedColumn> stacked = dStore.getStacked(tableName,
+                                                cProfile,
+                                                GroupFunction.COUNT,
+                                                PercentileFunction.P90,
+                                                GranularityFunction.MINUTE,
+                                                null,
+                                                begin,
+                                                end);
+// percentile path: one column with keyPercentile; fallback (< 5 non-empty buckets): keyCount instead
+Map<String, Double> keyPercentile = stacked.getFirst().getKeyPercentile();
+```
 
 [Return to Contents](#contents)
 

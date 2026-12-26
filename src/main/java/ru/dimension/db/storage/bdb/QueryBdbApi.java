@@ -4,6 +4,7 @@ import com.sleepycat.je.DatabaseException;
 import com.sleepycat.persist.EntityCursor;
 import com.sleepycat.persist.EntityIndex;
 import java.util.List;
+import java.util.Objects;
 import ru.dimension.db.metadata.CompressType;
 import ru.dimension.db.storage.bdb.entity.column.EColumn;
 import ru.dimension.db.storage.bdb.entity.column.HColumn;
@@ -18,7 +19,7 @@ public abstract class QueryBdbApi {
                                              boolean toInclusive)
       throws DatabaseException {
 
-    assert (index != null);
+    Objects.requireNonNull(index, "index must not be null");
 
     return index.entities(fromKey,
                           fromInclusive,

@@ -1,7 +1,6 @@
 package ru.dimension.db.storage.ch;
 
 import com.sleepycat.persist.EntityCursor;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import lombok.extern.log4j.Log4j2;
@@ -222,8 +221,7 @@ public class RawChImpl extends QueryJdbcApi implements RawDAO {
     Metadata metadata = primaryIndex.get(metadataKey.getTableId());
 
     if (metadata == null) {
-      log.info("No data found for metadata key -> " + metadataKey);
-      return new Metadata();
+      throw new IllegalStateException("No metadata found for key -> " + metadataKey);
     }
 
     return metadata;
@@ -345,12 +343,8 @@ public class RawChImpl extends QueryJdbcApi implements RawDAO {
                                   int limit,
                                   long begin,
                                   long end) {
-    if (compositeFilter != null && !compositeFilter.getConditions().isEmpty()) {
-      return getDistinctCommon(tableName, tsCProfile, cProfile, orderBy,
-                               compositeFilter, limit, begin, end, databaseDialect);
-    } else {
-      return getDistinctCommon(tableName, tsCProfile, cProfile, orderBy, limit, begin, end, databaseDialect);
-    }
+    return getDistinctCommon(tableName, tsCProfile, cProfile, orderBy,
+                             compositeFilter, limit, begin, end, databaseDialect);
   }
 
   @Override
@@ -368,7 +362,7 @@ public class RawChImpl extends QueryJdbcApi implements RawDAO {
                                           long end,
                                           int fetchSize,
                                           List<CProfile> cProfiles) {
-    return getBatchResultSetCommon(tableName, begin, end, fetchSize, cProfiles, databaseDialect);
+    return getBatchResultSetCommon(tableName, begin, end, fetchSize, cProfiles, databaseDialect, metaModelApi);
   }
 
   private long getFirstBlockIdLocal(byte tableId,

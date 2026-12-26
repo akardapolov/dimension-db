@@ -7,7 +7,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
-import lombok.EqualsAndHashCode;
 import lombok.Getter;
 import ru.dimension.db.exception.EnumByteExceedException;
 import ru.dimension.db.model.profile.CProfile;
@@ -20,7 +19,6 @@ import ru.dimension.db.storage.helper.EnumHelper;
 import ru.dimension.db.util.CachedLastLinkedHashMap;
 
 @Getter
-@EqualsAndHashCode(callSuper = true)
 public class UStore extends CommonServiceApi {
 
   private final Converter converter;
@@ -31,6 +29,9 @@ public class UStore extends CommonServiceApi {
   private final Map<Integer, CachedLastLinkedHashMap<Integer, Byte>> enumDictionaries;
 
   private final Map<Integer, LFUCache> conversionCacheMap;
+
+  /** Number of rows added so far (max row index + 1). */
+  private int rowCount;
 
   public UStore(Converter converter) {
     this(converter, null);
@@ -47,6 +48,10 @@ public class UStore extends CommonServiceApi {
   }
 
   public void addColumn(CProfile cProfile, SType sType) {
+    if (sType == null) {
+      throw new IllegalArgumentException(
+          "Storage type must be set for column " + cProfile.getColName() + " (colId=" + cProfile.getColId() + ")");
+    }
     int colId = cProfile.getColId();
     if (storageTypeMap.containsKey(colId)) {
       throw new IllegalArgumentException("Column already exists: " + colId);
@@ -78,9 +83,10 @@ public class UStore extends CommonServiceApi {
   }
 
   public void add(CProfile cProfile, int iR, Object currObject) {
+    rowCount = Math.max(rowCount, iR + 1);
     int colId = cProfile.getColId();
     SType sType = storageTypeMap.get(colId);
-    CType cType = Mapper.isCType(cProfile);
+    CType cType = Mapper.storedCType(cProfile);
 
     if (sType == SType.RAW) {
       Object value = convertRawValue(currObject, cProfile, cType);
@@ -120,6 +126,45 @@ public class UStore extends CommonServiceApi {
       throw new IllegalArgumentException("RAW column not initialized: " + colId);
     }
     columnData.add(iR, value);
+  }
+
+  /**
+    * Re-stores the already added rows of the column in the given storage type. Used when a
+    * batch is appended to an existing block: every column must keep the storage type the
+    * block was written with, otherwise the two formats would diverge inside one block.
+    *
+    * @throws IllegalStateException when the column cannot be converted (non-integer column or
+    *     the ENUM dictionary would exceed the byte range)
+    */
+  public void forceStorageType(CProfile cProfile, SType target) {
+    int colId = cProfile.getColId();
+    SType current = storageTypeMap.get(colId);
+    if (current == null) {
+      throw new IllegalArgumentException("Column is not initialized: " + colId);
+    }
+    if (current == target) {
+      return;
+    }
+    if (cProfile.getCsType().getCType() != CType.INT) {
+      throw new IllegalStateException(
+          "Cannot store column " + cProfile.getColName() + " (" + cProfile.getCsType().getCType()
+              + ") as " + target + ": only integer columns have a compressed storage type");
+    }
+    List<Integer> intValues = getIntegerListForColumn(colId, current, rowCount, cProfile);
+    if (intValues == null || intValues.size() != rowCount) {
+      throw new IllegalStateException(
+          "Cannot align rows of column " + cProfile.getColName() + " to change its storage type to " + target);
+    }
+    convertToNewStorage(colId, cProfile, target, intValues, Mapper.storedCType(cProfile));
+    if (storageTypeMap.get(colId) != target) {
+      // convertToNewStorage falls back to RAW when the ENUM dictionary overflows
+      removeColumn(cProfile);
+      addColumn(cProfile, current);
+      convertToNewStorage(colId, cProfile, current, intValues, Mapper.storedCType(cProfile));
+      throw new IllegalStateException(
+          "Cannot store column " + cProfile.getColName() + " as " + target
+              + ": more than 256 distinct values in the batch");
+    }
   }
 
   private void insertEnumValue(int colId, int iR, int value, CProfile cProfile) {
@@ -194,7 +239,7 @@ public class UStore extends CommonServiceApi {
         continue;
       }
 
-      CType cType = Mapper.isCType(cProfile);
+      CType cType = Mapper.storedCType(cProfile);
       List<Integer> intValues = getIntegerListForColumn(colId, currentType, totalRowCount, cProfile);
       if (intValues == null || intValues.size() != totalRowCount) continue;
 

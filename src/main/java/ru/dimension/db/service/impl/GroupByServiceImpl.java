@@ -7,7 +7,6 @@ import com.sleepycat.persist.EntityCursor;
 import java.text.Collator;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
 import java.util.Comparator;
@@ -302,8 +301,6 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
     }
   }
 
-  private static final int MIN_BUCKETS_FOR_PERCENTILE = PercentileUtil.MIN_BUCKETS_FOR_PERCENTILE;
-
   @Override
   public List<StackedColumn> getStacked(String tableName,
                                         CProfile cProfile,
@@ -436,13 +433,14 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
                                                      long end) {
     GranularityFunction resolved = GranularityFunction.resolve(granularityFunction, begin, end);
     long bucketSize = resolved.getMillis();
-
     List<long[]> buckets = PercentileUtil.buildBuckets(begin, end, bucketSize);
 
-    record BlockData(long[] timestamps, String[] values) {}
-    List<BlockData> blocks = new ArrayList<>();
+    List<Map<String, Integer>> perBucket = new ArrayList<>(buckets.size());
+    for (int i = 0; i < buckets.size(); i++) {
+      perBucket.add(new LinkedHashMap<>());
+    }
 
-    long previousBlockId = begin > 0 ? rawDAO.getPreviousBlockId(tableId, begin - 1) : 0;
+    long previousBlockId = rawDAO.getPreviousBlockId(tableId, begin);
     Map.Entry<MetadataKey, MetadataKey> keyEntry = getMetadataKeyPair(tableId, begin, end, previousBlockId);
 
     try (EntityCursor<Metadata> cursor = rawDAO.getMetadataEntityCursor(keyEntry.getKey(), keyEntry.getValue())) {
@@ -461,176 +459,33 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
             .converter(converter)
             .build();
 
+        Map<FilterCondition, String[]> filterCache = buildFilterCacheWithFormats(compositeFilter, context, columnKey);
+        BitSet accepted = acceptedRows(timestamps, begin, end, compositeFilter, filterCache);
+        if (accepted.isEmpty()) {
+          continue;
+        }
+
         SType sType = getSType(cProfile.getColId(), columnKey);
         String[] values = storageManager.readStringValues(context, cProfile, sType);
-        blocks.add(new BlockData(timestamps, values));
+
+        for (int i = accepted.nextSetBit(0); i >= 0 && i < values.length; i = accepted.nextSetBit(i + 1)) {
+          int b = PercentileUtil.bucketIndex(buckets, begin, bucketSize, timestamps[i]);
+          if (b < 0) {
+            continue;
+          }
+          String value = values[i] != null ? values[i] : "";
+          // same per-type semantics as the plain COUNT (scalar / map / array)
+          processValueByDataType(value, perBucket.get(b), cProfile, compositeFilter);
+        }
       }
+    } catch (RuntimeException re) {
+      throw re;
     } catch (Exception e) {
       throw new RuntimeException("Failed to read blocks for percentile on column "
           + cProfile.getColName(), e);
     }
 
-    // Collect counts per bucket, keeping zero buckets for keys seen elsewhere
-    List<Map<String, Integer>> perBucket = new ArrayList<>();
-    Set<String> allKeys = new LinkedHashSet<>();
-
-    for (long[] bucket : buckets) {
-      Map<String, Integer> bucketCounts = new LinkedHashMap<>();
-
-      for (BlockData block : blocks) {
-        Map<String, Integer> blockCounts = countValuesInRange(
-            block.timestamps(), block.values(), cProfile, compositeFilter, bucket[0], bucket[1]);
-        blockCounts.forEach((k, v) -> bucketCounts.merge(k, v, Integer::sum));
-      }
-
-      allKeys.addAll(bucketCounts.keySet());
-      perBucket.add(bucketCounts);
-    }
-
-    long nonEmptyBuckets = perBucket.stream().filter(m -> !m.isEmpty()).count();
-
-    if (nonEmptyBuckets < MIN_BUCKETS_FOR_PERCENTILE) {
-      log.warn("Not enough data buckets ({}) for percentile calculation on column '{}', falling back to percentile over the whole range",
-               nonEmptyBuckets, cProfile.getColName());
-      Map<String, Double> fallback = new LinkedHashMap<>();
-      allKeys.forEach(k -> fallback.put(k, 0.0));
-      for (Map<String, Integer> bucketCounts : perBucket) {
-        bucketCounts.forEach((k, v) -> fallback.merge(k, v.doubleValue(), Double::sum));
-      }
-      Map<String, Double> keyPercentile = new LinkedHashMap<>();
-      fallback.forEach((k, total) -> keyPercentile.put(k,
-          PercentileUtil.compute(List.of(total), percentileFunction.getValue())));
-      return List.of(StackedColumn.builder().key(begin).tail(end).keyPercentile(keyPercentile).build());
-    }
-
-    Map<String, List<Double>> groupValues = new LinkedHashMap<>();
-    allKeys.forEach(k -> groupValues.put(k, new ArrayList<>()));
-    for (Map<String, Integer> bucketCounts : perBucket) {
-      for (String key : allKeys) {
-        groupValues.get(key).add(bucketCounts.getOrDefault(key, 0).doubleValue());
-      }
-    }
-
-    Map<String, Double> keyPercentile = new LinkedHashMap<>();
-    for (Map.Entry<String, List<Double>> entry : groupValues.entrySet()) {
-      double p = PercentileUtil.compute(entry.getValue(), percentileFunction.getValue());
-      keyPercentile.put(entry.getKey(), p);
-    }
-
-    StackedColumn column = StackedColumn.builder()
-        .key(begin)
-        .tail(end)
-        .keyPercentile(keyPercentile)
-        .build();
-
-    return List.of(column);
-  }
-
-  /** Counts accepted values in [rangeBegin, rangeEnd] from already-loaded arrays. */
-  private Map<String, Integer> countValuesInRange(long[] timestamps,
-                                                  String[] values,
-                                                  CProfile cProfile,
-                                                  CompositeFilter compositeFilter,
-                                                  long rangeBegin,
-                                                  long rangeEnd) {
-    Map<String, Integer> counts = new LinkedHashMap<>();
-    for (int i = 0; i < timestamps.length && i < values.length; i++) {
-      long ts = timestamps[i];
-      if (ts < rangeBegin || ts > rangeEnd) {
-        continue;
-      }
-      if (compositeFilter != null && !compositeFilter.getConditions().isEmpty()) {
-        boolean accepted = true;
-        for (FilterCondition c : compositeFilter.getConditions()) {
-          if (!valueMatchesCondition(values[i], c)) {
-            accepted = false;
-            break;
-          }
-        }
-        if (!accepted) {
-          continue;
-        }
-      }
-      String value = values[i] != null ? values[i] : "";
-      DataType dataType = cProfile.getCsType().getDType();
-      if (DataType.MAP.equals(dataType) || DataType.ARRAY.equals(dataType)) {
-        // Keys/elements are counted individually
-        Set<String> keys = new LinkedHashSet<>();
-        try {
-          if (DataType.MAP.equals(dataType)) {
-            parseStringToTypedMap(value, String::new, MapArrayUtil::parseNumber, "=")
-                .keySet().forEach(keys::add);
-          } else {
-            Arrays.stream(parseStringToTypedArray(value, ","))
-                .map(String::trim)
-                .filter(s -> !s.isEmpty())
-                .forEach(keys::add);
-          }
-        } catch (Exception e) {
-          keys.add(value);
-        }
-        for (String key : keys) {
-          counts.merge(key, 1, Integer::sum);
-        }
-      } else {
-        counts.merge(value, 1, Integer::sum);
-      }
-    }
-    return counts;
-  }
-
-  private Map<String, Integer> countInRange(byte tableId,
-                                            CProfile tsProfile,
-                                            CProfile cProfile,
-                                            CompositeFilter compositeFilter,
-                                            long bucketBegin,
-                                            long bucketEnd) {
-    Map<String, Integer> counts = new LinkedHashMap<>();
-
-    long previousBlockId = rawDAO.getPreviousBlockId(tableId, bucketBegin);
-    Map.Entry<MetadataKey, MetadataKey> keyEntry = getMetadataKeyPair(tableId, bucketBegin, bucketEnd, previousBlockId);
-
-    try (EntityCursor<Metadata> cursor = rawDAO.getMetadataEntityCursor(keyEntry.getKey(), keyEntry.getValue())) {
-      Metadata columnKey;
-      while ((columnKey = cursor.next()) != null) {
-        long blockId = columnKey.getMetadataKey().getBlockId();
-        long[] timestamps = rawDAO.getRawLong(tableId, blockId, tsProfile.getColId());
-
-        StorageContext context = StorageContext.builder()
-            .tableId(tableId)
-            .blockId(blockId)
-            .timestamps(timestamps)
-            .rawDAO(rawDAO)
-            .enumDAO(enumDAO)
-            .histogramDAO(histogramDAO)
-            .converter(converter)
-            .build();
-
-        SType sType = getSType(cProfile.getColId(), columnKey);
-
-        Map<FilterCondition, String[]> filterCache = buildFilterCacheWithFormats(compositeFilter, context, columnKey);
-        BitSet accepted = acceptedRows(timestamps, bucketBegin, bucketEnd, compositeFilter, filterCache);
-
-        if (accepted.isEmpty()) {
-          continue;
-        }
-
-        try {
-          String[] values = storageManager.readStringValues(context, cProfile, sType);
-          for (int i = accepted.nextSetBit(0); i >= 0 && i < values.length; i = accepted.nextSetBit(i + 1)) {
-            String v = values[i] != null ? values[i] : "";
-            processValueByDataType(v, counts, cProfile, compositeFilter);
-          }
-        } catch (Exception e) {
-          log.error("Failed to read string values for column '{}' in bucket [{}, {}]: {}",
-                    cProfile.getColName(), bucketBegin, bucketEnd, e.toString(), e);
-        }
-      }
-    } catch (Exception e) {
-      log.error("Error in countInRange [{}, {}]: ", bucketBegin, bucketEnd, e);
-    }
-
-    return counts;
+    return PercentileUtil.buildCountResult(perBucket, percentileFunction.getValue(), begin, end);
   }
 
   @Override
@@ -1192,18 +1047,6 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
       if (getFilterDataForProfile(cProfile, compositeFilter) == null) {
         distinctSet.add(value);
       }
-    }
-  }
-
-  private String formatFloatingPoint(String value, CType cType) {
-    if (cType != CType.FLOAT && cType != CType.DOUBLE) {
-      return value;
-    }
-    try {
-      double num = Double.parseDouble(value);
-      return String.format("%.1f", num).replace(",", ".");
-    } catch (NumberFormatException e) {
-      return value;
     }
   }
 

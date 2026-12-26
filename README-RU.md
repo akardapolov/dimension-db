@@ -590,6 +590,7 @@ sequenceDiagram
 | 8  | putDataJdbcBatch        | Запись     | Пакетное сохранение из JDBC ResultSet             | String tableName, ResultSet resultSet, Integer batchSize                                                                          | void                                  |
 | 9  | getBlockKeyTailList     | Чтение     | Получить блоки с ключами и диапазонами            | String tableName, long begin, long end                                                                                            | List<BlockKeyTail>                    |
 | 10 | getStacked              | Чтение     | Получить агрегированные данные                    | String tableName, CProfile cProfile, GroupFunction groupFunction, CompositeFilter compositeFilter, long begin, long end           | List<StackedColumn>                   |
+| 10a | getStacked             | Чтение     | Получить агрегированные данные с перцентилем     | String tableName, CProfile cProfile, GroupFunction groupFunction, PercentileFunction percentileFunction, GranularityFunction granularityFunction, CompositeFilter compositeFilter, long begin, long end | List<StackedColumn>                   |
 | 11 | getGanttCount           | Чтение     | Двухуровневая группировка COUNT                   | String tableName, CProfile firstGrpBy, CProfile secondGrpBy, CompositeFilter compositeFilter, long begin, long end                | List<GanttColumnCount>                |
 | 12 | getGanttCount           | Чтение     | Двухуровневая группировка COUNT (многопоточная)   | String tableName, CProfile firstGrpBy, CProfile secondGrpBy, CompositeFilter compositeFilter, int batchSize, long begin, long end | List<GanttColumnCount>                |
 | 13 | getGanttSum             | Чтение     | Двухуровневая группировка SUM                     | String tableName, CProfile firstGrpBy, CProfile secondGrpBy, CompositeFilter compositeFilter, long begin, long end                | List<GanttColumnSum>                  |
@@ -811,6 +812,23 @@ sequenceDiagram
 | keyCount     | Map<String, Integer> | Пустая карта          | Структура ключ-значение, для хранения количества вхождений по каждому показателю в данных столбца таблицы cProfile при вызове Stacked API (для числовых и символьных типов данных) |
 | keySum       | Map<String, Double>  | Пустая карта          | Структура ключ-значение, для хранения суммы значений по каждому ключу (только для числовых типов данных)                                                                           |
 | keyAvg       | Map<String, Double>  | Пустая карта          | Структура ключ-значение, для хранения среднего значения по каждому ключу (только для числовых типов данных)                                                                        |
+| keyPercentile | Map<String, Double> | Пустая карта          | Структура ключ-значение, для хранения перцентиля (метод ближайшего ранга) по каждому ключу при вызове Stacked API с PercentileFunction. Для COUNT это перцентиль счётчиков ключа по бакетам (бакет без ключа считается нулём); для SUM/AVG это перцентиль по исходным значениям столбца за диапазон. Если данные есть менее чем в 5 бакетах, перцентиль не вычисляется: возвращается одна колонка [begin, end] с keyCount (суммы по каждому ключу) и пустым keyPercentile |
+
+Перегрузка Stacked API с перцентилем:
+
+```java
+// P90 поминутного COUNT по каждому ключу столбца за диапазон
+List<StackedColumn> stacked = dStore.getStacked(tableName,
+                                                cProfile,
+                                                GroupFunction.COUNT,
+                                                PercentileFunction.P90,
+                                                GranularityFunction.MINUTE,
+                                                null,
+                                                begin,
+                                                end);
+// путь перцентиля: одна колонка с keyPercentile; fallback (< 5 непустых бакетов): вместо неё keyCount
+Map<String, Double> keyPercentile = stacked.getFirst().getKeyPercentile();
+```
 
 [Вернуться в Оглавление](#Оглавление)
 

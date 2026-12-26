@@ -14,9 +14,12 @@ import ru.dimension.db.storage.bdb.entity.dictionary.DIntString;
 
 @Log4j2
 public class DimensionBdbImpl implements DimensionDAO {
-  private AtomicInteger longIdCounter;
-  private AtomicInteger doubleIdCounter;
-  private AtomicInteger stringIdCounter;
+  private static final String CONCURRENT_INSERT_MISSING =
+      "Dictionary value is reported as already present but cannot be read back: ";
+
+  private final AtomicInteger longIdCounter;
+  private final AtomicInteger doubleIdCounter;
+  private final AtomicInteger stringIdCounter;
 
   private final SecondaryIndex<Long, Integer, DIntLong> secondaryIndexLong;
   private final SecondaryIndex<Double, Integer, DIntDouble> secondaryIndexDouble;
@@ -63,8 +66,12 @@ public class DimensionBdbImpl implements DimensionDAO {
           return newId;
         }
       } catch (UniqueConstraintException e) {
-        // Collision: Value added concurrently
-        return secondaryIndexDouble.get(value).getParam();
+        // Collision: Value added concurrently by another writer
+        DIntDouble concurrent = secondaryIndexDouble.get(value);
+        if (concurrent == null) {
+          throw new IllegalStateException(CONCURRENT_INSERT_MISSING + value, e);
+        }
+        return concurrent.getParam();
       }
       // Occupied id: skip it and try the next one
     }
@@ -86,7 +93,11 @@ public class DimensionBdbImpl implements DimensionDAO {
           return newId;
         }
       } catch (UniqueConstraintException e) {
-        return secondaryIndexString.get(value).getParam();
+        DIntString concurrent = secondaryIndexString.get(value);
+        if (concurrent == null) {
+          throw new IllegalStateException(CONCURRENT_INSERT_MISSING + value, e);
+        }
+        return concurrent.getParam();
       }
     }
   }
@@ -107,7 +118,11 @@ public class DimensionBdbImpl implements DimensionDAO {
           return newId;
         }
       } catch (UniqueConstraintException e) {
-        return secondaryIndexLong.get(value).getParam();
+        DIntLong concurrent = secondaryIndexLong.get(value);
+        if (concurrent == null) {
+          throw new IllegalStateException(CONCURRENT_INSERT_MISSING + value, e);
+        }
+        return concurrent.getParam();
       }
     }
   }

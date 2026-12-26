@@ -1,32 +1,21 @@
 package ru.dimension.db.storage;
 
-import static ru.dimension.db.metadata.DataType.INT64;
+import static ru.dimension.db.service.mapping.Mapper.bytesToString;
+import static ru.dimension.db.service.mapping.Mapper.toEpochMilli;
 import static ru.dimension.db.util.MapArrayUtil.arrayToString;
 
-import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
-import java.nio.charset.StandardCharsets;
 import java.sql.Blob;
 import java.sql.Clob;
-import java.sql.Date;
 import java.sql.SQLException;
 import java.sql.Time;
-import java.sql.Timestamp;
-import java.sql.Wrapper;
-import java.time.Instant;
-import java.time.LocalDate;
-import java.time.LocalDateTime;
-import java.time.OffsetDateTime;
-import java.time.ZoneId;
-import java.time.ZoneOffset;
-import java.time.ZonedDateTime;
+import java.time.LocalTime;
 import java.util.Collection;
-import java.util.LinkedHashMap;
-import java.util.Map;
+import java.util.regex.Pattern;
 import lombok.extern.log4j.Log4j2;
 import ru.dimension.db.metadata.DataType;
 import ru.dimension.db.model.profile.CProfile;
@@ -35,6 +24,10 @@ import ru.dimension.db.service.mapping.Mapper;
 import ru.dimension.db.storage.helper.ClickHouseHelper;
 import ru.dimension.db.util.DateHelper;
 
+/**
+ * Dictionary encoding: one value rule per {@link DataType}. The dictionary (string/double/long) is
+ * determined solely by DType; decode never "searches" foreign dictionaries.
+ */
 @Log4j2
 public class Converter {
 
@@ -59,6 +52,7 @@ public class Converter {
   }
 
   private int encodeString(Object obj, CProfile cProfile) {
+    DataType dType = cProfile.getCsType().getDType();
     if (obj instanceof Inet4Address inet4Address) {
       return dimensionDAO.getOrLoad(inet4Address.getHostAddress());
     }
@@ -66,22 +60,20 @@ public class Converter {
       return dimensionDAO.getOrLoad(inet6Address.getHostAddress());
     }
     if (obj instanceof byte[] bytes) {
-      return dimensionDAO.getOrLoad(new String(bytes, StandardCharsets.UTF_8));
+      return dimensionDAO.getOrLoad(bytesToString(bytes, dType));
     }
     if (obj instanceof Clob clob) {
       try {
         return dimensionDAO.getOrLoad(clob.getSubString(1, (int) clob.length()));
       } catch (SQLException e) {
-        log.warn("Failed to read Clob in convertRawToInt: {}", e.getMessage());
-        return dimensionDAO.getOrLoad(String.valueOf(obj));
+        throw new RuntimeException("Failed to read Clob for column " + cProfile.getColName(), e);
       }
     }
     if (obj instanceof Blob blob) {
       try {
-        return dimensionDAO.getOrLoad(new String(blob.getBytes(1, (int) blob.length()), StandardCharsets.UTF_8));
+        return dimensionDAO.getOrLoad(bytesToString(blob.getBytes(1, (int) blob.length()), dType));
       } catch (SQLException e) {
-        log.warn("Failed to read Blob (Text) in convertRawToInt: {}", e.getMessage());
-        return dimensionDAO.getOrLoad(String.valueOf(obj));
+        throw new RuntimeException("Failed to read Blob for column " + cProfile.getColName(), e);
       }
     }
     if (obj.getClass().isArray()) {
@@ -97,15 +89,20 @@ public class Converter {
     if (obj instanceof Collection<?> collection) {
       return dimensionDAO.getOrLoad(arrayToString(collection.toArray()));
     }
-    return dimensionDAO.getOrLoad(String.valueOf(obj));
+    return dimensionDAO.getOrLoad(Mapper.convertRawToString(obj, cProfile));
   }
 
   private int encodeLong(Object obj, CProfile cProfile) {
     if (ClickHouseHelper.checkUnsigned(obj.getClass().getName())) {
       return dimensionDAO.getOrLoad(ClickHouseHelper.invokeMethod(obj, "longValue", Long.class));
     }
-    if (obj instanceof java.math.BigInteger bigInteger) {
-      return dimensionDAO.getOrLoad(bigInteger.longValue());
+    if (obj instanceof BigInteger bigInteger) {
+      try {
+        return dimensionDAO.getOrLoad(bigInteger.longValueExact());
+      } catch (ArithmeticException e) {
+        throw new IllegalArgumentException("Value " + bigInteger + " of column " + cProfile.getColName()
+                                             + " does not fit into BIGINT", e);
+      }
     }
     if (obj instanceof Number number) {
       return dimensionDAO.getOrLoad(number.longValue());
@@ -130,24 +127,29 @@ public class Converter {
     if (obj instanceof Boolean bool) {
       return bool ? 1 : 0;
     }
-    if (obj instanceof java.util.Date date) {
-      // TIME/TIMETZ are stored as millis-since-midnight (value itself)
-      return Math.toIntExact(date.getTime());
+    if (obj instanceof Time time) {
+      // TIME/TIMETZ are stored as millis since local midnight (the value itself)
+      return Math.toIntExact(time.toLocalTime().toNanoOfDay() / 1_000_000L);
+    }
+    if (obj instanceof LocalTime time) {
+      return Math.toIntExact(time.toNanoOfDay() / 1_000_000L);
     }
     if (obj instanceof Number number) {
-      return number.intValue();
+      return Mapper.convertRawToInt(number, cProfile);
     }
     if (ClickHouseHelper.checkUnsigned(obj.getClass().getName())) {
       return ClickHouseHelper.invokeMethod(obj, "intValue", Integer.class);
     }
-    throw new IllegalArgumentException(
-        "Cannot encode " + obj.getClass().getName() + " as integer column " + cProfile.getColName());
+    return Mapper.convertRawToInt(obj, cProfile);
   }
+
   /**
-   * One value rule per DType. The dictionary (string/double/long) is determined
-   * solely by DType; decode never "searches" foreign dictionaries.
+   * One value rule per DType. Every {@link DataType} constant is mapped explicitly; an unknown
+   * DType fails loudly instead of being treated as an int value.
    */
-  public enum Dict { NONE, STRING, DOUBLE, LONG }
+  public enum Dict {
+    NONE, STRING, DOUBLE, LONG
+  }
 
   public Dict dictFor(DataType dType) {
     return switch (dType) {
@@ -157,21 +159,27 @@ public class Converter {
            UNIQUEIDENTIFIER, IPV4, IPV6, BYTEA, JSONB, POINT, BINARY, RAW, VARBINARY, INTERVAL,
            UUID, ARRAY, MAP -> Dict.STRING;
       // Values kept as doubles in the double dictionary
-      case FLOAT64, DECIMAL, FLOAT4, REAL, FLOAT8, FLOAT32, FLOAT, NUMERIC, MONEY,
+      case FLOAT64, DEC, DECIMAL, FLOAT4, REAL, FLOAT8, FLOAT32, FLOAT, NUMERIC, MONEY,
            SMALLMONEY, DOUBLE, DOUBLE_PRECISION, NUMBER -> Dict.DOUBLE;
       // Values kept as longs in the long dictionary (incl. date/time as epoch millis)
       case LONG, OID, UINT32, UINT64, SERIAL, SMALLSERIAL, BIGSERIAL, BIGINT, INT64,
            INT128, INT256, DATE, DATE32, TIMESTAMP, TIMESTAMPTZ, DATETIME, DATETIME2,
            SMALLDATETIME -> Dict.LONG;
       // Integer-valued DTypes are stored as the value itself (no dictionary)
-      default -> Dict.NONE;
+      case BOOL, BOOLEAN, BIT, TIME, TIMETZ, UINT8, UINT16, INT1, INT2, INT4, INT8, INT16,
+           INT32, BYTE, TINYINT, INTEGER, SMALLINT, INT -> Dict.NONE;
     };
   }
 
-  private boolean isDateTimeDType(DataType dType) {
+  private static boolean isDateTimeDType(DataType dType) {
     return dType == DataType.DATE || dType == DataType.DATE32 || dType == DataType.TIMESTAMP
         || dType == DataType.TIMESTAMPTZ || dType == DataType.DATETIME || dType == DataType.DATETIME2
         || dType == DataType.SMALLDATETIME;
+  }
+
+  private static boolean isPlainDecimalDType(DataType dType) {
+    return dType == DataType.DECIMAL || dType == DataType.DEC || dType == DataType.NUMERIC
+        || dType == DataType.MONEY || dType == DataType.SMALLMONEY || dType == DataType.NUMBER;
   }
 
   public String convertIntToRaw(int objIndex,
@@ -185,16 +193,33 @@ public class Converter {
         yield (dType == DataType.IPV4 || dType == DataType.IPV6) ? getCanonicalHost(value) : value;
       }
       case NONE -> String.valueOf(objIndex);
-      case LONG -> isDateTimeDType(dType)
-          ? getDateForLong(objIndex)
-          : String.valueOf(dimensionDAO.getLongById(objIndex));
-      case DOUBLE -> {
-        double value = dimensionDAO.getDoubleById(objIndex);
-        yield (cProfile.getCsType().getCType() == CType.FLOAT)
-            ? String.valueOf((float) value)
+      case LONG -> {
+        long value = dimensionDAO.getLongById(objIndex);
+        yield isDateTimeDType(dType) ? DateHelper.format(value)
+            : dType == DataType.UINT64 ? Long.toUnsignedString(value)
             : String.valueOf(value);
       }
+      case DOUBLE -> {
+        double value = dimensionDAO.getDoubleById(objIndex);
+        yield formatDouble(value, dType, cProfile.getCsType().getCType());
+      }
     };
+  }
+
+  /** Same textual form as the RAW path ({@link Mapper#convertRawToString}). */
+  private static String formatDouble(double value, DataType dType, CType cType) {
+    if (cType == CType.FLOAT) {
+      return String.valueOf((float) value);
+    }
+    if (isPlainDecimalDType(dType)) {
+      return java.math.BigDecimal.valueOf(value).toPlainString();
+    }
+    return String.valueOf(value);
+  }
+
+  /** Null sentinel of the column's raw representation (readers compare against exactly this value). */
+  private static double nullDouble(CProfile cProfile) {
+    return cProfile.getCsType().getCType() == CType.FLOAT ? Mapper.FLOAT_NULL : Mapper.DOUBLE_NULL;
   }
 
   public long convertIntToLong(int objIndex,
@@ -214,7 +239,7 @@ public class Converter {
   public double convertIntToDouble(int objIndex,
                                    CProfile cProfile) {
     if (objIndex == Mapper.INT_NULL) {
-      return Mapper.DOUBLE_NULL;
+      return nullDouble(cProfile);
     }
     return switch (dictFor(cProfile.getCsType().getDType())) {
       case DOUBLE -> dimensionDAO.getDoubleById(objIndex);
@@ -225,95 +250,39 @@ public class Converter {
     };
   }
 
+  /** @deprecated identical to {@link #convertIntToDouble(int, CProfile)}; kept for callers. */
+  @Deprecated(forRemoval = false)
   public double convertIntFromDoubleLong(int objIndex,
                                          CProfile cProfile) {
-    if (objIndex == Mapper.INT_NULL) {
-      return Mapper.DOUBLE_NULL;
-    }
-    return switch (dictFor(cProfile.getCsType().getDType())) {
-      case DOUBLE -> dimensionDAO.getDoubleById(objIndex);
-      case LONG -> dimensionDAO.getLongById(objIndex);
-      case NONE -> objIndex;
-      case STRING -> throw new IllegalStateException(
-          "Cannot decode double from string dictionary column " + cProfile.getColName());
-    };
+    return convertIntToDouble(objIndex, cProfile);
   }
 
+  /**
+   * Block key for a timestamp column value: epoch millis for date/time DTypes, the numeric value
+   * itself for numeric DTypes. Fails loudly for unsupported values instead of returning {@code 0}.
+   */
   public long getKeyValue(Object obj, CProfile cProfile) {
     if (obj == null) {
       throw new IllegalArgumentException("Cannot derive key value from null for column " + cProfile.getColName());
     }
 
-    switch (cProfile.getCsType().getDType()) {
-      case LONG, INTEGER -> {
-        if (obj instanceof Long l) {
-          return l;
-        } else if (obj instanceof Number n) {
-          return n.longValue();
-        } else {
-          return ((Integer) obj).longValue();
-        }
-      }
-      case DATE, DATE32, TIMESTAMP, TIMESTAMPTZ, DATETIME, DATETIME2, SMALLDATETIME -> {
-        if (obj instanceof Timestamp ts) {
-          return ts.getTime();
-        } else if (obj instanceof Instant instant) {
-          return instant.toEpochMilli();
-        } else if (obj instanceof LocalDateTime localDateTime) {
-          return localDateTime.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
-        } else if (obj instanceof LocalDate localDate) {
-          return localDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
-        } else if (obj instanceof java.util.Date javaDate) {
-          return javaDate.getTime();
-        } else if (obj instanceof OffsetDateTime offsetDateTime) {
-          return offsetDateTime.toInstant().toEpochMilli();
-        } else if (obj instanceof ZonedDateTime zonedDateTime) {
-          return zonedDateTime.toInstant().toEpochMilli();
-        } else if (obj instanceof Date date) {
-          return date.getTime();
-        } else if (obj instanceof byte[] ba) {
-          java.sql.Timestamp timestamp = new java.sql.Timestamp(
-              java.nio.ByteBuffer.wrap(ba).getLong()
-          );
-          java.util.Date date = new java.util.Date(timestamp.getTime());
-          return date.getTime();
-        } else {
-          return handleOracleTimestamp(obj, cProfile);
-        }
-      }
-      default -> {
-        return 0L;
-      }
+    DataType dType = cProfile.getCsType().getDType();
+    if (isDateTimeDType(dType)) {
+      return toEpochMilli(obj, cProfile);
     }
-  }
-
-  private long handleOracleTimestamp(Object obj, CProfile cProfile) {
-    if (obj instanceof Timestamp) {
-      return ((Timestamp) obj).getTime();
-    }
-    if (obj instanceof java.util.Date date) {
-      return date.getTime();
-    }
-    if (obj instanceof Wrapper) {
-      try {
-        Timestamp ts = ((Wrapper) obj).unwrap(Timestamp.class);
-        return ts.getTime();
-      } catch (SQLException ignored) {
-        log.warn("Unwrap failed, fall through");
-      }
+    if (obj instanceof Number number) {
+      return number.longValue();
     }
     throw new IllegalArgumentException(
-        "Unsupported date/time value type " + obj.getClass().getName()
-            + " for column " + cProfile.getColName());
-  }
-
-  private String getDateForLong(int key) {
-    return Instant.ofEpochMilli(dimensionDAO.getLongById(key))
-        .atZone(ZoneId.systemDefault())
-        .format(DateHelper.FORMATTER);
+        "Unsupported key value type " + obj.getClass().getName() + " for column "
+            + cProfile.getColName() + " (" + dType + ")");
   }
 
   private String getCanonicalHost(String host) {
+    if (!IP_LITERAL.matcher(host).matches()) {
+      // Not an IP literal: no DNS lookup (slow, non-deterministic); return as is
+      return host;
+    }
     try {
       return InetAddress.getByName(host).getHostAddress();
     } catch (UnknownHostException e) {
@@ -321,4 +290,7 @@ public class Converter {
       return host;
     }
   }
+
+  private static final Pattern IP_LITERAL = Pattern.compile(
+      "([0-9]{1,3}(\\.[0-9]{1,3}){3})|\\[?([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F:.%]*]?");
 }

@@ -2,20 +2,28 @@ package ru.dimension.db.service.store;
 
 import java.util.ArrayList;
 import java.util.List;
-import lombok.EqualsAndHashCode;
 import lombok.Getter;
 import ru.dimension.db.model.profile.CProfile;
 import ru.dimension.db.service.CommonServiceApi;
 import ru.dimension.db.util.CachedLastLinkedHashMap;
 
+/**
+ * Timestamp column buffer of one block (the first timestamp column of the table).
+ *
+ * <p>Input rows are not required to be sorted: {@code getBlockId()} is the minimum and
+ * {@code getTail()} is the maximum timestamp of the block, so the block key covers every
+ * row it holds. Rows are still expected to arrive with consecutive {@code iR} indexes.
+ */
 @Getter
-@EqualsAndHashCode(callSuper = true)
 public class TStore extends CommonServiceApi {
 
   private final int initialCapacity;
 
   private final List<List<Long>> rawData;
   private final CachedLastLinkedHashMap<Integer, Integer> mapping;
+
+  private long blockId = Long.MAX_VALUE;
+  private long tail = Long.MIN_VALUE;
 
   public TStore(int initialCapacity,
                 List<CProfile> cProfiles) {
@@ -40,18 +48,12 @@ public class TStore extends CommonServiceApi {
       throw new IllegalArgumentException("Column is not a timestamp column: colId=" + colId);
     }
     this.rawData.get(slot).add(iR, key);
+    blockId = Math.min(blockId, key);
+    tail = Math.max(tail, key);
   }
 
   public int size() {
     return this.rawData.getFirst().size();
-  }
-
-  public long getBlockId() {
-    return this.rawData.getFirst().getFirst();
-  }
-
-  public long getTail() {
-    return this.rawData.getFirst().getLast();
   }
 
   public int[] mappingToArray() {

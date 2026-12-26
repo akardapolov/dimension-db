@@ -153,7 +153,18 @@ public interface DStore {
       throws SqlColMetadataException, BeginEndWrongOrderException;
 
   /**
-   * Get list stacked data by column with percentile support
+   * Get list stacked data by column with percentile support.
+   *
+   * <p>COUNT: the range is split into buckets of the given granularity; for every key the percentile
+   * of its per-bucket counts is returned in keyPercentile (nearest-rank, a bucket without the key
+   * counts as 0). If fewer than 5 buckets contain data, no percentile is computed: a single column
+   * [begin, end] is returned with keyCount (totals per key) and an empty keyPercentile.
+   * The last bucket may be shorter than the granularity because end is inclusive.
+   *
+   * <p>SUM/AVG: the percentile is taken over the raw column values of the range, not over bucket aggregates.
+   *
+   * <p>For MAP columns COUNT is weighted by the map values, as in the plain COUNT.
+   * An empty result is an empty list.
    *
    * @param tableName            - Table name
    * @param cProfile             - Column profile

@@ -31,7 +31,10 @@ public class HistogramStorageWriter implements StorageWriter {
     long blockId = context.getBlockId();
     boolean compression = context.isCompressionEnabled();
 
-    if (compression) {
+    if (context.getExistingBlockRowCount() > 0) {
+      context.getHistogramDAO().merge(tableId, blockId, colId, h.getIndices(), h.getValues(),
+                                      context.getExistingBlockRowCount(), compression);
+    } else if (compression) {
       context.getHistogramDAO().putCompressedKeysValues(tableId, blockId, colId, h.getIndices(), h.getValues());
     } else {
       // Equivalent of StoreServiceImpl.getArrayFromMapHEntry(h)

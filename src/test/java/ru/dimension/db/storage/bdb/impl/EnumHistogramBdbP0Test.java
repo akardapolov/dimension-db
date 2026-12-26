@@ -13,9 +13,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
- * Review P0/P1: EnumDAO and HistogramDAO block writes must detect duplicates
- * instead of silently overwriting, and reads of missing blocks must fail
- * with a clear message instead of empty arrays / NPEs downstream.
+ * Duplicate blockId policy (same as RawBdbImpl): identical content is an idempotent no-op,
+ * different content is merged instead of failing half-way through a block. Reads of missing
+ * blocks fail with a clear message instead of empty arrays / NPEs downstream.
  */
 public class EnumHistogramBdbP0Test {
 
@@ -36,16 +36,18 @@ public class EnumHistogramBdbP0Test {
   }
 
   @Test
-  public void duplicateEnumBlockWithDifferentDataThrows() throws Exception {
-    enumDao.putEColumn((byte) 1, 10L, 5, new int[]{7, 8}, new byte[]{0, 1}, false);
+  public void duplicateEnumBlockWithDifferentDataMerges() throws Exception {
+    byte c0 = Byte.MIN_VALUE;
+    byte c1 = (byte) (Byte.MIN_VALUE + 1);
+    enumDao.putEColumn((byte) 1, 10L, 5, new int[]{7, 8}, new byte[]{c0, c1}, false);
 
-    assertThrows(IllegalStateException.class, () ->
-        enumDao.putEColumn((byte) 1, 10L, 5, new int[]{9, 9}, new byte[]{1, 1}, false));
+    // codes are relative to Byte.MIN_VALUE: existing data decodes to [7, 8], fresh to [9, 8]
+    enumDao.putEColumn((byte) 1, 10L, 5, new int[]{9, 8}, new byte[]{c0, c1}, false);
 
-    // Old data must remain intact after the rejected write
-    EColumn kept = enumDao.getEColumnValues((byte) 1, 10L, 5);
-    assertArrayEquals(new int[]{7, 8}, kept.getValues());
-    assertArrayEquals(new byte[]{0, 1}, kept.getDataByte());
+    EColumn merged = enumDao.getEColumnValues((byte) 1, 10L, 5);
+    assertArrayEquals(new int[]{7, 8, 9}, merged.getValues());
+    byte c2 = (byte) (Byte.MIN_VALUE + 2);
+    assertArrayEquals(new byte[]{c0, c1, c2, c1}, merged.getDataByte());
   }
 
   @Test
@@ -59,6 +61,7 @@ public class EnumHistogramBdbP0Test {
   public void duplicateHistogramBlockWithDifferentDataThrows() {
     histogramDao.put((byte) 2, 20L, 6, new int[][]{{1, 5}, {10, 20}});
 
+    // the DAO cannot shift run indices without the row count of the existing block
     assertThrows(IllegalStateException.class, () ->
         histogramDao.put((byte) 2, 20L, 6, new int[][]{{1, 5}, {99, 99}}));
 
@@ -67,6 +70,18 @@ public class EnumHistogramBdbP0Test {
 
     // Old data must remain intact after the rejected writes
     assertArrayEquals(new int[][]{{1, 5}, {10, 20}}, histogramDao.get((byte) 2, 20L, 6));
+  }
+
+  @Test
+  public void histogramMergeShiftsFreshRunsByExistingRowCount() {
+    histogramDao.putCompressedKeysValues((byte) 4, 40L, 6, new int[]{0, 3}, new int[]{10, 20});
+    // second batch of the same block: 7 rows already stored, new runs start at row 0 and 2
+    histogramDao.merge((byte) 4, 40L, 6, new int[]{0, 2}, new int[]{20, 30}, 7, true);
+    assertArrayEquals(new int[][]{{0, 3, 7, 9}, {10, 20, 20, 30}}, histogramDao.get((byte) 4, 40L, 6));
+
+    // column not yet part of the block: shifted runs are written as is
+    histogramDao.merge((byte) 4, 40L, 9, new int[]{0, 1}, new int[]{1, 2}, 7, false);
+    assertArrayEquals(new int[][]{{7, 8}, {1, 2}}, histogramDao.get((byte) 4, 40L, 9));
   }
 
   @Test

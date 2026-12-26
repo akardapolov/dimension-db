@@ -6,10 +6,12 @@ import com.sleepycat.persist.PrimaryIndex;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.stream.IntStream;
+import java.util.Objects;
 import lombok.extern.log4j.Log4j2;
 import org.xerial.snappy.Snappy;
 import ru.dimension.db.metadata.CompressType;
@@ -35,6 +37,16 @@ import ru.dimension.db.util.CachedLastLinkedHashMap;
 @Log4j2
 public class RawBdbImpl extends QueryBdbApi implements RawDAO {
 
+  /**
+   * Two batches may start with the same timestamp, i.e. share the same blockId. Re-writing
+   * identical content is an idempotent no-op (retry after a failure); different content is merged
+   * into the existing block (values are appended), so nothing is lost. The same policy is applied
+   * by {@link EnumBdbImpl} and {@link HistogramBdbImpl}; the caller ({@code StoreServiceImpl})
+   * keeps the storage type of every column identical to the existing block.
+   *
+   * <p>Concurrent writers to the same table must be serialized by the caller (one writer per table):
+   * the read-modify-write of a merge is not transactional.
+   */
   private final PrimaryIndex<MetadataKey, Metadata> primaryIndex;
   private final PrimaryIndex<ColumnKey, RColumn> primaryIndexDataColumn;
 
@@ -43,9 +55,9 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
     this.primaryIndexDataColumn = store.getPrimaryIndex(ColumnKey.class, RColumn.class);
   }
 
-  /** Объединение блоков: unions the column lists of two block headers. */
+  /** Block merge: unions the column lists of two block headers. */
   private static Metadata mergeMetadata(Metadata existing, Metadata fresh) {
-    java.util.LinkedHashMap<Integer, Byte> rawColumns = new java.util.LinkedHashMap<>();
+    LinkedHashMap<Integer, Byte> rawColumns = new LinkedHashMap<>();
     int[] oldIds = existing.getRawColIds() == null ? new int[0] : existing.getRawColIds();
     byte[] oldKeys = existing.getRawCTypeKeys() == null ? new byte[0] : existing.getRawCTypeKeys();
     for (int i = 0; i < oldIds.length; i++) {
@@ -74,61 +86,48 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
   }
 
   private static int[] union(int[] a, int[] b) {
-    java.util.LinkedHashSet<Integer> set = new java.util.LinkedHashSet<>();
+    LinkedHashSet<Integer> set = new LinkedHashSet<>();
     if (a != null) for (int v : a) set.add(v);
     if (b != null) for (int v : b) set.add(v);
     return set.stream().mapToInt(Integer::intValue).toArray();
   }
 
-  /** Array-aware comparison (Lombok equals is reference-based for arrays). */
-  private static boolean rColumnEquals(RColumn a, RColumn b) {
-    if (!java.util.Objects.equals(a.getCompressionType(), b.getCompressionType())) {
-      return false;
-    }
-    return Arrays.equals(a.getDataByte(), b.getDataByte())
-        && Arrays.equals(a.getDataInt(), b.getDataInt())
-        && Arrays.equals(a.getDataLong(), b.getDataLong())
-        && Arrays.equals(a.getDataFloat(), b.getDataFloat())
-        && Arrays.equals(a.getDataDouble(), b.getDataDouble())
-        && Arrays.equals(a.getDataString(), b.getDataString());
-  }
-
-  private static boolean metadataEquals(Metadata a, Metadata b) {    return Arrays.equals(a.getRawCTypeKeys(), b.getRawCTypeKeys())
-        && Arrays.equals(a.getRawColIds(), b.getRawColIds())
-        && Arrays.equals(a.getEnumColIds(), b.getEnumColIds())
-        && Arrays.equals(a.getHistogramColIds(), b.getHistogramColIds());
-  }
-
   /**
-   * Two batches may start with the same timestamp. Re-writing identical content is
-   * an idempotent no-op; different content is merged into the existing block
-   * (values are appended), so nothing is lost.
+   * Strict insert first; only a lost race (or a second batch with the same blockId) pays
+   * for the extra read. {@code RColumn} is a Lombok {@code @Data} class: its equals compares
+   * arrays with {@code Arrays.equals}, so {@link Objects#equals} is array-aware.
    */
   private void putColumn(RColumn rColumn) {
     ColumnKey key = rColumn.getColumnKey();
-    RColumn existing = this.primaryIndexDataColumn.get(key);
-    if (existing != null) {
-      if (rColumnEquals(existing, rColumn)) {
+    if (!this.primaryIndexDataColumn.putNoOverwrite(rColumn)) {
+      RColumn existing = this.primaryIndexDataColumn.get(key);
+      if (existing == null) {
+        throw new IllegalStateException(
+            "Block column already exists but cannot be read: tableId=" + key.getTableId()
+                + ", blockId=" + key.getBlockId() + ", colId=" + key.getColId());
+      }
+      if (Objects.equals(existing, rColumn)) {
         return;
       }
       this.primaryIndexDataColumn.put(mergeRColumn(existing, rColumn));
-      return;
-    }
-    if (!this.primaryIndexDataColumn.putNoOverwrite(rColumn)) {
-      throw new IllegalStateException(
-          "Block column already exists: tableId=" + key.getTableId()
-              + ", blockId=" + key.getBlockId() + ", colId=" + key.getColId());
     }
   }
 
   /**
-   * Объединение блоков: appends the fresh column values to the existing ones.
-   * Compressed columns are decompressed, concatenated and re-compressed with the
-   * compression type of the fresh write; strings are merged with their
+   * Block merge: appends the fresh column values to the existing ones. Both columns must
+   * have the same compression type (it is a per-table setting); compressed columns are
+   * decompressed, concatenated and re-compressed; strings are merged with their
    * code-point length arrays.
    */
   private RColumn mergeRColumn(RColumn existing, RColumn fresh) {
-    CompressType type = fresh.getCompressionType() == null ? CompressType.NONE : fresh.getCompressionType();
+    CompressType type = compressionTypeOf(fresh);
+    if (type != compressionTypeOf(existing)) {
+      throw new IllegalStateException(
+          "Cannot merge block column with different compression types ("
+              + compressionTypeOf(existing) + " vs " + type + "): tableId="
+              + existing.getColumnKey().getTableId() + ", blockId=" + existing.getColumnKey().getBlockId()
+              + ", colId=" + existing.getColumnKey().getColId());
+    }
     RColumn.RColumnBuilder builder = RColumn.builder()
         .columnKey(existing.getColumnKey())
         .compressionType(type);
@@ -160,26 +159,22 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
         case DOUBLE -> builder.dataByte(Snappy.compress(
             concatArrays(rawDoubles(existing), rawDoubles(fresh), new double[0])));
         default -> {
-          if (fresh.getDataByte() != null || existing.getDataByte() != null) {
-            builder.dataByte(concatArrays(
-                existing.getDataByte() == null ? new byte[0] : existing.getDataByte(),
-                fresh.getDataByte() == null ? new byte[0] : fresh.getDataByte(),
-                new byte[0]));
-          }
-          if (fresh.getDataInt() != null || existing.getDataInt() != null) {
+          // Uncompressed (NONE) blocks keep exactly one typed array; both sides must carry the same type
+          requireSameField(existing, fresh);
+          if (existing.getDataByte() != null) {
+            builder.dataByte(concatArrays(rawBytes(existing), rawBytes(fresh), new byte[0]));
+          } else if (existing.getDataInt() != null) {
             builder.dataInt(concatArrays(rawInts(existing), rawInts(fresh), new int[0]));
-          }
-          if (fresh.getDataLong() != null || existing.getDataLong() != null) {
+          } else if (existing.getDataLong() != null) {
             builder.dataLong(concatArrays(rawLongs(existing), rawLongs(fresh), new long[0]));
-          }
-          if (fresh.getDataFloat() != null || existing.getDataFloat() != null) {
+          } else if (existing.getDataFloat() != null) {
             builder.dataFloat(concatArrays(rawFloats(existing), rawFloats(fresh), new float[0]));
-          }
-          if (fresh.getDataDouble() != null || existing.getDataDouble() != null) {
+          } else if (existing.getDataDouble() != null) {
             builder.dataDouble(concatArrays(rawDoubles(existing), rawDoubles(fresh), new double[0]));
-          }
-          if (fresh.getDataString() != null || existing.getDataString() != null) {
+          } else if (existing.getDataString() != null) {
             builder.dataString(concatArrays(rawStrings(existing), rawStrings(fresh), new String[0]));
+          } else {
+            throw new IllegalStateException("Empty block column cannot be merged: " + existing.getColumnKey());
           }
         }
       }
@@ -191,16 +186,47 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
     return builder.build();
   }
 
+  private static CompressType compressionTypeOf(RColumn c) {
+    return c.getCompressionType() == null ? CompressType.NONE : c.getCompressionType();
+  }
+
+  /**
+   * Uncompressed RColumns hold exactly one typed array. A merge of two different types
+   * would interleave unrelated rows, so it is rejected.
+   */
+  private static void requireSameField(RColumn existing, RColumn fresh) {
+    boolean eByte = existing.getDataByte() != null, fByte = fresh.getDataByte() != null;
+    boolean eInt = existing.getDataInt() != null, fInt = fresh.getDataInt() != null;
+    boolean eLong = existing.getDataLong() != null, fLong = fresh.getDataLong() != null;
+    boolean eFloat = existing.getDataFloat() != null, fFloat = fresh.getDataFloat() != null;
+    boolean eDouble = existing.getDataDouble() != null, fDouble = fresh.getDataDouble() != null;
+    boolean eString = existing.getDataString() != null, fString = fresh.getDataString() != null;
+    if (eByte != fByte || eInt != fInt || eLong != fLong || eFloat != fFloat
+        || eDouble != fDouble || eString != fString) {
+      throw new IllegalStateException(
+          "Cannot merge block columns of different value types: tableId="
+              + existing.getColumnKey().getTableId() + ", blockId=" + existing.getColumnKey().getBlockId()
+              + ", colId=" + existing.getColumnKey().getColId());
+    }
+  }
+
+  private byte[] rawBytes(RColumn c) {
+    return c.getDataByte() == null ? new byte[0] : c.getDataByte();
+  }
+
   private int[] rawInts(RColumn c) {
     if (c.getDataInt() != null) {
       return c.getDataInt();
     }
     if (c.getDataByte() != null && CompressType.INT.equals(c.getCompressionType())) {
       try {
-      return Snappy.uncompressIntArray(c.getDataByte());
+        return Snappy.uncompressIntArray(c.getDataByte());
       } catch (IOException e) {
-      throw new RuntimeException("Failed to decompress int column for merge", e);
+        throw new RuntimeException("Failed to decompress int column for merge", e);
       }
+    }
+    if (c.getDataByte() != null) {
+      throw new IllegalStateException("Unexpected compressed int column layout: " + c.getColumnKey());
     }
     return new int[0];
   }
@@ -211,10 +237,13 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
     }
     if (c.getDataByte() != null && CompressType.LONG.equals(c.getCompressionType())) {
       try {
-      return Snappy.uncompressLongArray(c.getDataByte());
+        return Snappy.uncompressLongArray(c.getDataByte());
       } catch (IOException e) {
-      throw new RuntimeException("Failed to decompress long column for merge", e);
+        throw new RuntimeException("Failed to decompress long column for merge", e);
       }
+    }
+    if (c.getDataByte() != null) {
+      throw new IllegalStateException("Unexpected compressed long column layout: " + c.getColumnKey());
     }
     return new long[0];
   }
@@ -225,10 +254,13 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
     }
     if (c.getDataByte() != null && CompressType.FLOAT.equals(c.getCompressionType())) {
       try {
-      return convertDoubleArrayToFloatArray(Snappy.uncompressDoubleArray(c.getDataByte()));
+        return convertDoubleArrayToFloatArray(Snappy.uncompressDoubleArray(c.getDataByte()));
       } catch (IOException e) {
-      throw new RuntimeException("Failed to decompress float column for merge", e);
+        throw new RuntimeException("Failed to decompress float column for merge", e);
       }
+    }
+    if (c.getDataByte() != null) {
+      throw new IllegalStateException("Unexpected compressed float column layout: " + c.getColumnKey());
     }
     return new float[0];
   }
@@ -239,10 +271,13 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
     }
     if (c.getDataByte() != null && CompressType.DOUBLE.equals(c.getCompressionType())) {
       try {
-      return Snappy.uncompressDoubleArray(c.getDataByte());
+        return Snappy.uncompressDoubleArray(c.getDataByte());
       } catch (IOException e) {
-      throw new RuntimeException("Failed to decompress double column for merge", e);
+        throw new RuntimeException("Failed to decompress double column for merge", e);
       }
+    }
+    if (c.getDataByte() != null) {
+      throw new IllegalStateException("Unexpected compressed double column layout: " + c.getColumnKey());
     }
     return new double[0];
   }
@@ -255,9 +290,9 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
         && c.getDataInt() != null) {
       String uncompressed;
       try {
-      uncompressed = Snappy.uncompressString(c.getDataByte());
+        uncompressed = Snappy.uncompressString(c.getDataByte());
       } catch (IOException e) {
-      throw new RuntimeException("Failed to decompress string column for merge", e);
+        throw new RuntimeException("Failed to decompress string column for merge", e);
       }
       String[] result = new String[c.getDataInt().length];
       int pos = 0;
@@ -267,6 +302,10 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
         pos = next;
       }
       return result;
+    }
+    if (c.getDataByte() != null || c.getDataInt() != null) {
+      // data without the code-point lengths (or vice versa) cannot be decoded: refuse to lose rows
+      throw new IllegalStateException("Unexpected compressed string column layout: " + c.getColumnKey());
     }
     return new String[0];
   }
@@ -327,10 +366,10 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
 
     Metadata existing = this.primaryIndex.get(metadata.getMetadataKey());
     if (existing != null) {
-      if (metadataEquals(existing, metadata)) {
+      if (Objects.equals(existing, metadata)) {
         return;
       }
-      // Объединение блоков: the second batch may carry extra columns — extend the header
+      // Block merge: the second batch may carry extra columns — extend the header
       this.primaryIndex.put(mergeMetadata(existing, metadata));
       return;
     }
@@ -697,7 +736,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
                   .toArray();
               String concatenated = stringList.stream()
                   .map(s -> s == null ? "" : s)
-                  .reduce("", String::concat);
+                  .collect(java.util.stream.Collectors.joining());
               byte[] compressedString = Snappy.compress(concatenated);
               putColumn(
                   RColumn.builder()
@@ -721,152 +760,115 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
   public byte[] getRawByte(byte tableId,
                            long blockId,
                            int colId) {
-    RColumn rColumn = this.primaryIndexDataColumn.get(
-        ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build());
-
-    if (rColumn == null) {
-      log.info("No data found for byte t::b::c -> " + tableId + "::" + blockId + "::" + colId);
-      return new byte[0];
-    }
-
-    if (isNotBlockCompressed(rColumn)) {
-      return rColumn.getDataByte();
-    }
-
-    try {
-      return Snappy.uncompress(rColumn.getDataByte());
-    } catch (Exception e) {
-      throw new RuntimeException("Failed to read raw byte column t::b::c -> "
-          + tableId + "::" + blockId + "::" + colId, e);
-    }
+    RColumn rColumn = loadColumn(tableId, blockId, colId, "byte");
+    if (rColumn == null) return new byte[0];
+    return isNotBlockCompressed(rColumn)
+        ? requireField(rColumn, rColumn.getDataByte(), "byte[]")
+        : uncompress(rColumn, "byte", Snappy::uncompress);
   }
 
   @Override
   public int[] getRawInt(byte tableId,
                          long blockId,
                          int colId) {
-    RColumn rColumn = this.primaryIndexDataColumn.get(
-        ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build());
-
-    if (rColumn == null) {
-      log.info("No data found for int t::b::c -> " + tableId + "::" + blockId + "::" + colId);
-      return new int[0];
-    }
-
-    if (isNotBlockCompressed(rColumn)) {
-      return rColumn.getDataInt();
-    }
-
-    try {
-      return Snappy.uncompressIntArray(rColumn.getDataByte());
-    } catch (Exception e) {
-      throw new RuntimeException("Failed to read raw int column t::b::c -> "
-          + tableId + "::" + blockId + "::" + colId, e);
-    }
+    RColumn rColumn = loadColumn(tableId, blockId, colId, "int");
+    if (rColumn == null) return new int[0];
+    return isNotBlockCompressed(rColumn)
+        ? requireField(rColumn, rColumn.getDataInt(), "int[]")
+        : uncompress(rColumn, "int", Snappy::uncompressIntArray);
   }
 
   @Override
   public long[] getRawLong(byte tableId,
                            long blockId,
                            int colId) {
-    RColumn rColumn = this.primaryIndexDataColumn.get(
-        ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build());
-
-    if (rColumn == null) {
-      log.info("No data found for long t::b::c -> " + tableId + "::" + blockId + "::" + colId);
-      return new long[0];
-    }
-
-    if (isNotBlockCompressed(rColumn)) {
-      return rColumn.getDataLong();
-    }
-
-    try {
-      return Snappy.uncompressLongArray(rColumn.getDataByte());
-    } catch (Exception e) {
-      throw new RuntimeException("Failed to read raw long column t::b::c -> "
-          + tableId + "::" + blockId + "::" + colId, e);
-    }
+    RColumn rColumn = loadColumn(tableId, blockId, colId, "long");
+    if (rColumn == null) return new long[0];
+    return isNotBlockCompressed(rColumn)
+        ? requireField(rColumn, rColumn.getDataLong(), "long[]")
+        : uncompress(rColumn, "long", Snappy::uncompressLongArray);
   }
 
   @Override
   public float[] getRawFloat(byte tableId,
                              long blockId,
                              int colId) {
-    RColumn rColumn = this.primaryIndexDataColumn.get(
-        ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build());
-
-    if (rColumn == null) {
-      log.info("No data found for float t::b::c -> " + tableId + "::" + blockId + "::" + colId);
-      return new float[0];
-    }
-
-    if (isNotBlockCompressed(rColumn)) {
-      return rColumn.getDataFloat();
-    }
-
-    try {
-      return convertDoubleArrayToFloatArray(Snappy.uncompressDoubleArray(rColumn.getDataByte()));
-    } catch (Exception e) {
-      throw new RuntimeException("Failed to read raw float column t::b::c -> "
-          + tableId + "::" + blockId + "::" + colId, e);
-    }
+    RColumn rColumn = loadColumn(tableId, blockId, colId, "float");
+    if (rColumn == null) return new float[0];
+    return isNotBlockCompressed(rColumn)
+        ? requireField(rColumn, rColumn.getDataFloat(), "float[]")
+        : uncompress(rColumn, "float", b -> convertDoubleArrayToFloatArray(Snappy.uncompressDoubleArray(b)));
   }
 
   @Override
   public double[] getRawDouble(byte tableId,
                                long blockId,
                                int colId) {
-    RColumn rColumn = this.primaryIndexDataColumn.get(
-        ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build());
-
-    if (rColumn == null) {
-      log.info("No data found for double t::b::c -> " + tableId + "::" + blockId + "::" + colId);
-      return new double[0];
-    }
-
-    if (isNotBlockCompressed(rColumn)) {
-      return rColumn.getDataDouble();
-    }
-
-    try {
-      return Snappy.uncompressDoubleArray(rColumn.getDataByte());
-    } catch (Exception e) {
-      throw new RuntimeException("Failed to read raw double column t::b::c -> "
-          + tableId + "::" + blockId + "::" + colId, e);
-    }
+    RColumn rColumn = loadColumn(tableId, blockId, colId, "double");
+    if (rColumn == null) return new double[0];
+    return isNotBlockCompressed(rColumn)
+        ? requireField(rColumn, rColumn.getDataDouble(), "double[]")
+        : uncompress(rColumn, "double", Snappy::uncompressDoubleArray);
   }
 
   @Override
   public String[] getRawString(byte tableId,
                                long blockId,
                                int colId) {
-    RColumn rColumn = this.primaryIndexDataColumn.get(
-        ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build());
-
-    if (rColumn == null) {
-      log.info("No data found for string t::b::c -> " + tableId + "::" + blockId + "::" + colId);
-      return new String[0];
-    }
-
+    RColumn rColumn = loadColumn(tableId, blockId, colId, "string");
+    if (rColumn == null) return new String[0];
     if (isNotBlockCompressed(rColumn)) {
-      return rColumn.getDataString();
+      return requireField(rColumn, rColumn.getDataString(), "String[]");
     }
-
-    try {
-      String uncompressString = Snappy.uncompressString(rColumn.getDataByte());
-      List<String> dataString = new ArrayList<>();
+    return uncompress(rColumn, "string", bytes -> {
+      String uncompressString = Snappy.uncompressString(bytes);
+      int[] lengths = requireField(rColumn, rColumn.getDataInt(), "code-point lengths");
+      List<String> dataString = new ArrayList<>(lengths.length);
       int pos = 0;
-      for (int length : rColumn.getDataInt()) {
+      for (int length : lengths) {
         int next = uncompressString.offsetByCodePoints(pos, length);
         dataString.add(uncompressString.substring(pos, next));
         pos = next;
       }
-
       return getStringFromList(dataString);
+    });
+  }
+
+  /**
+   * @return the stored column, or {@code null} when the block does not hold this column.
+   *     Absence is a legitimate state: a column added to the table after the block was written
+   *     has no data in older blocks, so callers get an empty array (see {@code getRaw*}).
+   */
+  private RColumn loadColumn(byte tableId, long blockId, int colId, String kind) {
+    RColumn rColumn = this.primaryIndexDataColumn.get(
+        ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build());
+    if (rColumn == null) {
+      log.debug("No data found for {} t::b::c -> {}::{}::{}", kind, tableId, blockId, colId);
+    }
+    return rColumn;
+  }
+
+  /** An uncompressed column keeps its value in exactly one typed field; a missing one is corruption. */
+  private static <T> T requireField(RColumn rColumn, T field, String expected) {
+    if (field == null) {
+      throw new IllegalStateException("Raw column " + rColumn.getColumnKey()
+                                        + " is expected to hold " + expected + " but the field is empty");
+    }
+    return field;
+  }
+
+  @FunctionalInterface
+  private interface SnappyReader<T> {
+    T read(byte[] bytes) throws IOException;
+  }
+
+  private <T> T uncompress(RColumn rColumn, String kind, SnappyReader<T> reader) {
+    try {
+      return reader.read(requireField(rColumn, rColumn.getDataByte(), "compressed bytes"));
     } catch (Exception e) {
-      throw new RuntimeException("Failed to read raw string column t::b::c -> "
-          + tableId + "::" + blockId + "::" + colId, e);
+      throw new RuntimeException("Failed to read raw " + kind + " column t::b::c -> "
+          + rColumn.getColumnKey().getTableId() + "::" + rColumn.getColumnKey().getBlockId()
+          + "::" + rColumn.getColumnKey().getColId(), e);
     }
   }
 
@@ -920,7 +922,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
   @Override
   public long getPreviousBlockId(byte tableId,
                                  long blockId) {
-    return getLastBlockIdLocal(tableId, 0L, blockId);
+    return getLastBlockIdLocal(tableId, Long.MIN_VALUE, blockId);
   }
 
   @Override
@@ -928,12 +930,12 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
                               int tsColId,
                               long begin,
                               long end) {
-    return getFirstBlockIdLocal(tableId, tsColId, begin, end);
+    return getFirstBlockIdLocal(tableId, begin, end);
   }
 
   @Override
   public long getLastBlockId(byte tableId) {
-    return getLastBlockIdLocal(tableId, 0L, Long.MAX_VALUE);
+    return getLastBlockIdLocal(tableId, Long.MIN_VALUE, Long.MAX_VALUE);
   }
 
   /**
@@ -948,10 +950,10 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
                              int tsColId,
                              long begin,
                              long end) {
-    java.util.List<Long> candidates = new ArrayList<>();
-    if (begin > 0) {
-      long prev = getLastBlockIdLocal(tableId, 0L, begin - 1);
-      if (prev != 0L) {
+    List<Long> candidates = new ArrayList<>();
+    if (begin > Long.MIN_VALUE) {
+      Long prev = lastBlockIdOrNull(tableId, Long.MIN_VALUE, begin - 1);
+      if (prev != null) {
         candidates.add(prev);
       }
     }
@@ -965,7 +967,7 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
       }
     }
 
-    java.util.Collections.reverse(candidates);
+    Collections.reverse(candidates);
     for (long candidateBlockId : candidates) {
       long[] timestamps = getRawLong(tableId, candidateBlockId, tsColId);
       long maxInRange = Long.MIN_VALUE;
@@ -1085,85 +1087,42 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
     throw new RuntimeException("Not supported");
   }
 
+  /** Smallest blockId in [{@code begin}, {@code end}], {@code Long.MAX_VALUE} when there is none. */
   private long getFirstBlockIdLocal(byte tableId,
-                                    int tsColId,
                                     long begin,
                                     long end) {
-    AtomicLong blockId = new AtomicLong(Long.MAX_VALUE);
-
     MetadataKey beginMK = MetadataKey.builder().tableId(tableId).blockId(begin).build();
     MetadataKey endMK = MetadataKey.builder().tableId(tableId).blockId(end).build();
 
-    EntityCursor<MetadataKey> cursor = this.primaryIndex.keys(beginMK, true, endMK, true);
-
-    try (cursor) {
-      for (MetadataKey metadataKey : cursor) {
-        blockId.set(Math.min(blockId.get(), metadataKey.getBlockId()));
-      }
+    try (EntityCursor<MetadataKey> cursor = this.primaryIndex.keys(beginMK, true, endMK, true)) {
+      MetadataKey first = cursor.first();
+      return first != null ? first.getBlockId() : Long.MAX_VALUE;
     } catch (Exception e) {
       throw new RuntimeException("Failed to find first block id for tableId=" + tableId, e);
     }
-
-    return blockId.get();
   }
 
+  /** Greatest blockId in [{@code begin}, {@code end}], {@code 0} when there is none. */
   private long getLastBlockIdLocal(byte tableId,
-                                   int tsColId,
                                    long begin,
                                    long end) {
-    AtomicLong blockId = new AtomicLong(Long.MIN_VALUE);
+    Long last = lastBlockIdOrNull(tableId, begin, end);
+    return last != null ? last : 0L;
+  }
 
+  /** @return greatest blockId in [{@code begin}, {@code end}] or {@code null} when there is none. */
+  private Long lastBlockIdOrNull(byte tableId,
+                                 long begin,
+                                 long end) {
     MetadataKey beginMK = MetadataKey.builder().tableId(tableId).blockId(begin).build();
     MetadataKey endMK = MetadataKey.builder().tableId(tableId).blockId(end).build();
 
-    EntityCursor<MetadataKey> cursor = this.primaryIndex.keys(beginMK, true, endMK, true);
-
-    try (cursor) {
-      for (MetadataKey metadataKey : cursor) {
-        blockId.set(Math.max(blockId.get(), metadataKey.getBlockId()));
-      }
+    try (EntityCursor<MetadataKey> cursor = this.primaryIndex.keys(beginMK, true, endMK, true)) {
+      MetadataKey last = cursor.last();
+      return last != null ? last.getBlockId() : null;
     } catch (Exception e) {
-      log.error(e.getMessage());
+      throw new RuntimeException(
+          "Failed to find last block id for tableId=" + tableId + " in [" + begin + ", " + end + "]", e);
     }
-
-    long[] timestamps = getRawLong(tableId, blockId.get(), tsColId);
-
-    if (timestamps.length != 0) {
-      IntStream iRow = IntStream.range(0, timestamps.length);
-      iRow.forEach(iR -> {
-        if (timestamps[iR] >= begin & timestamps[iR] <= end) {
-          blockId.set(Math.max(blockId.get(), timestamps[iR]));
-        }
-      });
-
-    }
-
-    if (blockId.get() == Long.MIN_VALUE) {
-      blockId.set(0L);
-    }
-
-    return blockId.get();
-  }
-
-  private long getLastBlockIdLocal(byte tableId,
-                                   long begin,
-                                   long end) {
-    long lastBlockId = 0L;
-
-    MetadataKey beginMK = MetadataKey.builder().tableId(tableId).blockId(begin).build();
-    MetadataKey endMK = MetadataKey.builder().tableId(tableId).blockId(end).build();
-
-    EntityCursor<MetadataKey> cursor
-        = this.primaryIndex.keys(beginMK, true, endMK, true);
-
-    if (cursor != null) {
-      try (cursor) {
-        if (cursor.last() != null) {
-          lastBlockId = cursor.last().getBlockId();
-        }
-      }
-    }
-
-    return lastBlockId;
   }
 }

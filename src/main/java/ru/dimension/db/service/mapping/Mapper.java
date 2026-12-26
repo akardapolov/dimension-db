@@ -7,33 +7,53 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.net.Inet4Address;
 import java.net.Inet6Address;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.sql.Blob;
 import java.sql.Clob;
-import java.sql.Date;
 import java.sql.SQLException;
 import java.sql.Time;
 import java.sql.Timestamp;
-import java.text.SimpleDateFormat;
+import java.sql.Wrapper;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.OffsetDateTime;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
-import java.util.LinkedHashMap;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
+import java.time.format.DateTimeParseException;
+import java.time.temporal.TemporalAccessor;
+import java.time.temporal.ChronoField;
+import java.util.Base64;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
-import java.util.TimeZone;
 import java.util.UUID;
 import java.util.function.Predicate;
+import java.util.regex.Pattern;
 import lombok.extern.log4j.Log4j2;
 import ru.dimension.db.metadata.DataType;
+import ru.dimension.db.metadata.DTGroup;
 import ru.dimension.db.model.profile.CProfile;
+import ru.dimension.db.model.profile.cstype.CSType;
 import ru.dimension.db.model.profile.cstype.CType;
 import ru.dimension.db.model.profile.cstype.SType;
 import ru.dimension.db.storage.helper.ClickHouseHelper;
 
+/**
+ * Raw JDBC value → storage value conversions and DB type name → {@link DataType}/{@link CType} mapping.
+ *
+ * <p>Null sentinels: {@link #INT_NULL}, {@link #LONG_NULL}, {@link #FLOAT_NULL}, {@link #DOUBLE_NULL}
+ * are persisted on disk and therefore kept as is. Note that {@code FLOAT_NULL}/{@code DOUBLE_NULL}
+ * are the smallest <i>positive</i> values of their type; every aggregation must exclude them
+ * (readers already map them to {@code NaN} / empty string).
+ */
 @Log4j2
-public class Mapper {
+public final class Mapper {
 
   public static final int INT_NULL = Integer.MIN_VALUE;
   public static final long LONG_NULL = Long.MIN_VALUE;
@@ -41,82 +61,135 @@ public class Mapper {
   public static final double DOUBLE_NULL = Double.MIN_VALUE;
   public static final String STRING_NULL = "";
 
-  private static final String DATETIME_FORMAT = "yyyy-MM-dd HH:mm:ss";
-  private static final TimeZone UTC_ZONE = TimeZone.getTimeZone("UTC");
+  private static final DateTimeFormatter UTC_DATE_TIME = new DateTimeFormatterBuilder()
+      .appendPattern("yyyy-MM-dd")
+      .optionalStart()
+      .appendLiteral(' ')
+      .appendPattern("HH:mm:ss")
+      .optionalStart()
+      .appendFraction(ChronoField.MILLI_OF_SECOND, 0, 9, true)
+      .optionalEnd()
+      .optionalEnd()
+      .toFormatter();
 
-  public Mapper() {
+  private static final Pattern EPOCH_MILLIS = Pattern.compile("-?\\d{10,}");
+
+  private Mapper() {}
+
+  /**
+   * CType decided when the table metadata was loaded. Stored blocks are read and written with
+   * that type, so a later change of the mapping rules does not break existing blocks; profiles
+   * built without a type fall back to {@link #isCType(CProfile)}.
+   */
+  public static CType storedCType(CProfile cProfile) {
+    CSType csType = cProfile.getCsType();
+    return csType != null && csType.getCType() != null ? csType.getCType() : isCType(cProfile);
   }
 
-  public static CType isCType(CProfile cProfile) {
-    String typeName = cProfile.getColDbTypeName().toUpperCase();
+  // ---------------------------------------------------------------------------------------------
+  // Type mapping
+  // ---------------------------------------------------------------------------------------------
 
+  public static CType isCType(CProfile cProfile) {
+    String rawTypeName = cProfile.getColDbTypeName();
+    String typeName = rawTypeName.toUpperCase();
+
+    // Composite types first: "Array(Decimal(10,2))" is an ARRAY, not a DECIMAL
+    if (isComposite(typeName)) return CType.STRING;
+    if (typeName.equals("NULLABLE") || typeName.startsWith("NULLABLE(")) return CType.STRING;
+    if (typeName.equals("SET") || typeName.startsWith("SET(")) return CType.STRING;
     if (typeName.contains("FIXEDSTRING")) return CType.STRING;
     if (typeName.contains("ENUM")) return CType.STRING;
-    if (typeName.contains("SET")) return CType.STRING;
 
     if (typeName.equals("DOUBLE PRECISION")) return CType.DOUBLE;
 
     if (typeName.contains("DECIMAL")) return CType.DOUBLE;
     if (typeName.contains("DATETIME")) return CType.LONG;
-    if (typeName.contains("NULLABLE")) return CType.STRING;
-    if (typeName.contains("ARRAY")) return CType.STRING;
-    if (typeName.contains("MAP")) return CType.STRING;
 
     DataType dataType = isDBType(cProfile);
+    return isCType(dataType, rawTypeName);
+  }
+
+  private static CType isCType(DataType dataType, String rawTypeName) {
     return switch (dataType) {
-      case UINT8, UINT16, INT16, INT2, INT4, INT8, INT32,
-           INTEGER, SMALLINT, INT, BIT, TIME, TIMETZ, TINYINT ->
-          CType.INT;
+      case BOOL, BOOLEAN, UINT8, UINT16, INT16, INT2, INT4, INT32,
+           INTEGER, SMALLINT, INT, BIT, TIME, TIMETZ, TINYINT, BYTE, INT1 -> CType.INT;
       case OID, DATE, TIMESTAMP, TIMESTAMPTZ, DATETIME, DATETIME2, SMALLDATETIME,
            UINT32, UINT64, INT64, INT128, INT256,
-           SERIAL, SMALLSERIAL, BIGSERIAL, LONG, BIGINT ->
-          CType.LONG;
+           SERIAL, SMALLSERIAL, BIGSERIAL, LONG, BIGINT -> CType.LONG;
       case FLOAT4, FLOAT32, REAL -> CType.FLOAT;
-      case FLOAT64, NUMERIC, FLOAT, FLOAT8, MONEY, SMALLMONEY, DECIMAL, DOUBLE,
+      case FLOAT64, NUMERIC, FLOAT, FLOAT8, MONEY, SMALLMONEY, DECIMAL, DEC, DOUBLE,
            DOUBLE_PRECISION, NUMBER -> CType.DOUBLE;
+      // PostgreSQL "int8" is an 8-byte bigint; ClickHouse "Int8" is a 1-byte integer
+      case INT8 -> isPostgreSqlInt8(rawTypeName) ? CType.LONG : CType.INT;
       default -> CType.STRING;
     };
   }
 
   public static DataType isDBType(CProfile cProfile) {
     String typeName = cProfile.getColDbTypeName().toUpperCase();
+    if (isComposite(typeName)) return compositeType(typeName);
+    if (typeName.equals("NULLABLE") || typeName.startsWith("NULLABLE(")) return DataType.NULLABLE;
+    return isDBType(typeName, cProfile.getColDbTypeName());
+  }
 
-    if (typeName.contains("UNSIGNED")) {
-      if (typeName.contains("TINYINT")) return DataType.UINT8;
-      if (typeName.contains("SMALLINT")) return DataType.UINT16;
-      if (typeName.contains("INT") || typeName.contains("INTEGER")) return DataType.UINT32;
-      if (typeName.contains("BIGINT")) return DataType.UINT64;
+  private static DataType isDBType(String typeName, String rawTypeName) {
+    // Strip parameters ("TIMESTAMP(6)", "VARCHAR(255)", "NUMBER(10,2)") before matching
+    String base = typeName.replaceAll("\\([^)]*\\)", " ").replaceAll("\\s+", " ").trim();
+
+    if (base.contains("UNSIGNED")) {
+      if (base.contains("TINYINT")) return DataType.UINT8;
+      if (base.contains("SMALLINT")) return DataType.UINT16;
+      // BIGINT first: "BIGINT UNSIGNED" also contains "INT"
+      if (base.contains("BIGINT")) return DataType.UINT64;
+      if (base.contains("INT") || base.contains("INTEGER")) return DataType.UINT32;
     }
 
-    if (typeName.equals("DOUBLE PRECISION")) return DataType.DOUBLE_PRECISION;
+    if (base.equals("DOUBLE PRECISION")) return DataType.DOUBLE_PRECISION;
 
-    if (typeName.contains("DECIMAL")) return DataType.DECIMAL;
-    if (typeName.contains("FIXEDSTRING")) return DataType.FIXEDSTRING;
-    if (typeName.contains("ENUM8")) return DataType.ENUM8;
-    if (typeName.contains("ENUM16")) return DataType.ENUM16;
-    if (typeName.contains("ENUM")) return DataType.ENUM;
+    if (base.contains("DECIMAL")) return DataType.DECIMAL;
+    if (base.contains("FIXEDSTRING")) return DataType.FIXEDSTRING;
+    if (base.contains("ENUM8")) return DataType.ENUM8;
+    if (base.contains("ENUM16")) return DataType.ENUM16;
+    if (base.contains("ENUM")) return DataType.ENUM;
 
-    if (typeName.contains("TIMESTAMP WITH TIME ZONE")) return DataType.TIMESTAMPTZ;
+    if (base.contains("TIMESTAMP WITH TIME ZONE")) return DataType.TIMESTAMPTZ;
 
-    if (typeName.equals("DATETIME")) return DataType.DATETIME;
-    if (typeName.equals("DATETIME2")) return DataType.DATETIME2;
-    if (typeName.contains("DATETIME")) return DataType.DATETIME;
+    if (base.equals("DATETIME")) return DataType.DATETIME;
+    if (base.equals("DATETIME2")) return DataType.DATETIME2;
+    if (base.contains("DATETIME")) return DataType.DATETIME;
 
-    if (typeName.contains("NULLABLE")) return DataType.NULLABLE;
-    if (typeName.contains("ARRAY")) return DataType.ARRAY;
-    if (typeName.contains("MAP")) return DataType.MAP;
+    if (base.contains("BLOB SUB_TYPE TEXT")) return DataType.TEXT;
 
-    if (typeName.contains("BLOB SUB_TYPE TEXT")) return DataType.TEXT;
-
-    if (typeName.contains("SET")) return DataType.SET;
-
+    if (base.equals("SET") || base.startsWith("SET ")) return DataType.SET;
     try {
-      return DataType.valueOf(typeName);
+      return DataType.valueOf(base);
     } catch (IllegalArgumentException e) {
-      log.warn("Unknown data type: {}, fallback to STRING", typeName);
+      log.warn("Unknown data type: {}, fallback to STRING", rawTypeName);
       return DataType.STRING;
     }
   }
+
+  private static boolean isComposite(String typeName) {
+    return typeName.startsWith("ARRAY(") || typeName.equals("ARRAY")
+        || typeName.startsWith("MAP(") || typeName.equals("MAP");
+  }
+
+  private static DataType compositeType(String typeName) {
+    return typeName.startsWith("ARRAY") ? DataType.ARRAY : DataType.MAP;
+  }
+
+  /**
+   * PostgreSQL reports {@code bigint} as {@code "int8"} (lowercase), ClickHouse reports its 1-byte
+   * integer as {@code "Int8"}; the JDBC type name keeps the case of the server.
+   */
+  private static boolean isPostgreSqlInt8(String rawTypeName) {
+    return "int8".equals(rawTypeName);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Raw → storage values
+  // ---------------------------------------------------------------------------------------------
 
   public static int convertRawToInt(Object obj,
                                     CProfile cProfile) {
@@ -124,70 +197,119 @@ public class Mapper {
       return INT_NULL;
     }
     switch (cProfile.getCsType().getDType()) {
-      case UINT8:
-      case UINT16:
-      case INT16:
-      case INT32:
-      case INT2:
-      case INT4:
-      case INT8:
-      case NUMBER:
-      case INTEGER:
-      case SMALLINT:
-      case INT:
-      case BIGINT:
-      case TIME:
-      case TIMETZ:
-      case TINYINT:
-        if (obj instanceof BigDecimal bd) {
-          return bd.intValue();
-        } else if (obj instanceof Double db) {
-          return db.intValue();
-        } else if (obj instanceof Long lng) {
-          return lng.intValue();
-        } else if (obj instanceof Short sh) {
-          return sh.intValue();
-        } else if (obj instanceof Time t) {
-          return Math.toIntExact(t.getTime());
-        } else if (obj instanceof Float f) {
-          return f.intValue();
-        } else if (obj instanceof Byte b) {
-          return b.intValue();
-        } else if (ClickHouseHelper.checkUnsigned(obj.getClass().getName())) {
-          return ClickHouseHelper.invokeMethod(obj, "intValue", Integer.class);
-        }
-        return (Integer) obj;
-      case BIT:
-      case BOOL:
+      case UINT8, UINT16, INT16, INT32, INT2, INT4, INT8, INT1, BYTE, NUMBER, INTEGER, SMALLINT,
+           INT, BIGINT, TINYINT, BIT, BOOL, BOOLEAN, TIME, TIMETZ -> {
         if (obj instanceof Boolean b) {
           return b ? 1 : 0;
         }
-        if (obj instanceof Number n) {
+        if (obj instanceof Time t) {
+          return timeToMillisSinceMidnight(t.toLocalTime());
+        }
+        if (obj instanceof LocalTime t) {
+          return timeToMillisSinceMidnight(t);
+        }
+        if ((cProfile.getCsType().getDType() == DataType.BIT
+            || cProfile.getCsType().getDType() == DataType.BOOL
+            || cProfile.getCsType().getDType() == DataType.BOOLEAN) && obj instanceof Number n) {
           return n.intValue() != 0 ? 1 : 0;
         }
-        return INT_NULL;
-      default:
-        return INT_NULL;
+        if (ClickHouseHelper.checkUnsigned(obj.getClass().getName())) {
+          return ClickHouseHelper.invokeMethod(obj, "intValue", Integer.class);
+        }
+        if (obj instanceof Number n) {
+          return narrowToInt(n, cProfile);
+        }
+        if (obj instanceof String s) {
+          return Integer.parseInt(s.trim());
+        }
+        throw cannotConvert(obj, cProfile, "int");
+      }
+      default ->
+        throw new IllegalStateException("DType " + cProfile.getCsType().getDType()
+                                            + " of column " + cProfile.getColName() + " is not an integer column");
     }
   }
 
-  private static long parseUtcDateTimeString(String s) {
-    try {
-      SimpleDateFormat sdf = new SimpleDateFormat(DATETIME_FORMAT);
-      sdf.setTimeZone(UTC_ZONE);
-      return sdf.parse(s).getTime();
-    } catch (Exception e) {
-      // ignore
+  private static int narrowToInt(Number n, CProfile cProfile) {
+    if (n instanceof BigDecimal || n instanceof BigInteger || n instanceof Long || n instanceof Double
+        || n instanceof Float || n instanceof Short || n instanceof Byte) {
+      try {
+        return new BigDecimal(n.toString()).intValueExact();
+      } catch (ArithmeticException e) {
+        throw new IllegalArgumentException("Value " + n + " of column " + cProfile.getColName()
+                                             + " does not fit into INT", e);
+      }
+    }
+    return n.intValue();
+  }
+
+  /** Milliseconds since local midnight, as stored for TIME/TIMETZ (fits into int). */
+  private static int timeToMillisSinceMidnight(LocalTime t) {
+    return Math.toIntExact(t.toNanoOfDay() / 1_000_000L);
+  }
+
+  /**
+   * Single entry point for date/time → epoch millis. Used by both the RAW and the dictionary path.
+   * Zone policy: {@link LocalDate} → UTC midnight; {@link LocalDateTime} → default zone;
+   * {@link java.util.Date}/{@link Timestamp}/{@link OffsetDateTime}/{@link ZonedDateTime} → instant.
+   *
+   * @throws IllegalArgumentException for an unsupported value type or an unparsable string
+   */
+  public static long toEpochMilli(Object obj, CProfile cProfile) {
+    if (obj == null) {
+      throw new IllegalArgumentException("Cannot derive epoch millis from null for column " + cProfile.getColName());
+    }
+    if (obj instanceof Number n) {
+      return n.longValue();
+    }
+    if (obj instanceof Timestamp ts) {
+      return ts.getTime();
+    } else if (obj instanceof Instant instant) {
+      return instant.toEpochMilli();
+    } else if (obj instanceof LocalDateTime localDateTime) {
+      return localDateTime.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+    } else if (obj instanceof LocalDate localDate) {
+      return localDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
+    } else if (obj instanceof java.util.Date javaDate) {
+      return javaDate.getTime();
+    } else if (obj instanceof OffsetDateTime offsetDateTime) {
+      return offsetDateTime.toInstant().toEpochMilli();
+    } else if (obj instanceof ZonedDateTime zonedDateTime) {
+      return zonedDateTime.toInstant().toEpochMilli();
+    } else if (obj instanceof byte[] ba) {
+      if (ba.length < Long.BYTES) {
+        throw new IllegalArgumentException("Byte value of length " + ba.length
+                                               + " is too short for a timestamp in column " + cProfile.getColName());
+      }
+      return ByteBuffer.wrap(ba).getLong();
+    } else if (obj instanceof String s) {
+      return parseUtcDateTimeString(s, cProfile);
+    } else if (obj instanceof Wrapper wrapper) {
+      try {
+        return wrapper.unwrap(Timestamp.class).getTime();
+      } catch (SQLException e) {
+        throw new IllegalArgumentException("Cannot unwrap " + obj.getClass().getName()
+                                               + " to Timestamp for column " + cProfile.getColName(), e);
+      }
+    }
+    throw new IllegalArgumentException("Unsupported date/time value type " + obj.getClass().getName()
+                                           + " for column " + cProfile.getColName());
+  }
+
+  private static long parseUtcDateTimeString(String s, CProfile cProfile) {
+    String value = s.trim();
+    if (EPOCH_MILLIS.matcher(value).matches()) {
+      return Long.parseLong(value);
     }
     try {
-      return Timestamp.valueOf(s).getTime();
-    } catch (Exception e) {
-      // ignore
-    }
-    try {
-      return Long.parseLong(s);
-    } catch (Exception e) {
-      return LONG_NULL;
+      TemporalAccessor parsed = UTC_DATE_TIME.parse(value);
+      LocalDateTime local = parsed.isSupported(ChronoField.HOUR_OF_DAY)
+          ? LocalDateTime.from(parsed)
+          : LocalDate.from(parsed).atStartOfDay();
+      return local.toInstant(ZoneOffset.UTC).toEpochMilli();
+    } catch (DateTimeParseException e) {
+      throw new IllegalArgumentException("Cannot parse '" + s + "' as date/time for column "
+                                             + cProfile.getColName(), e);
     }
   }
 
@@ -197,88 +319,50 @@ public class Mapper {
       return LONG_NULL;
     }
 
-    switch (cProfile.getCsType().getDType()) {
-      case DATE:
-      case TIMESTAMP:
-      case TIMESTAMPTZ:
-      case DATETIME:
-      case DATETIME2:
-      case SMALLDATETIME:
-        if (obj instanceof Number number) {
-          return number.longValue();
-        }
-        if (obj instanceof Timestamp ts) {
-          return ts.getTime();
-        } else if (obj instanceof Instant instant) {
-          return instant.toEpochMilli();
-        } else if (obj instanceof LocalDateTime localDateTime) {
-          return localDateTime.atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli();
-        } else if (obj instanceof LocalDate localDate) {
-          return localDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
-        } else if (obj instanceof Date date) {
-          return date.getTime();
-        } else if (obj instanceof byte[] ba) {
-          java.sql.Timestamp timestamp = new java.sql.Timestamp(
-              java.nio.ByteBuffer.wrap(ba).getLong()
-          );
-          java.util.Date date = new java.util.Date(timestamp.getTime());
-          return date.getTime();
-        } else if (obj instanceof OffsetDateTime offsetDateTime) {
-          return offsetDateTime.toInstant().toEpochMilli();
-        } else if (obj instanceof String s) {
-          return parseUtcDateTimeString(s);
-        }
-        return LONG_NULL;
-      case OID:
-      case BIGSERIAL:
-      case UINT32:
-      case INT64:
-      case UINT64:
-      case LONG:
-        if (obj instanceof Long) {
-          return (Long) obj;
-        } else if (obj instanceof String s) {
-          try {
-            return Long.parseLong(s);
-          } catch (Exception e) {
-            return LONG_NULL;
-          }
-        } else if (ClickHouseHelper.checkUnsigned(obj.getClass().getName())) {
-          return ClickHouseHelper.invokeMethod(obj, "longValue", Long.class);
-        }
-        return ((Number) obj).longValue();
-      case INT128:
-      case INT256:
-        if (obj instanceof BigInteger bigInteger) {
-          return bigInteger.longValue();
-        }
-      case SERIAL:
-      case SMALLSERIAL:
-        if (obj instanceof Integer i) {
-          return i.longValue();
-        }
-      case INTEGER:
-      case INT:
-      case BIGINT:
-      case NUMBER:
-      case SMALLINT:
-      case INT2:
-      case INT4:
-      case INT8:
-      case INT16:
-      case INT32:
-      case TINYINT:
-        return switch (obj) {
-          case Long l -> l;
-          case Integer i -> i.longValue();
-          case BigDecimal bd -> bd.longValue();
-          case Number n -> n.longValue();
-          case String s -> Long.parseLong(s);
-          default -> LONG_NULL;
-        };
+    DataType dType = cProfile.getCsType().getDType();
+    switch (dType) {
+      case DATE, DATE32, TIMESTAMP, TIMESTAMPTZ, DATETIME, DATETIME2, SMALLDATETIME:
+        return toEpochMilli(obj, cProfile);
+      case OID, BIGSERIAL, UINT32, INT64, UINT64, LONG, INT128, INT256,
+           SERIAL, SMALLSERIAL, INTEGER, INT, BIGINT, NUMBER, SMALLINT, INT2, INT4, INT8,
+           INT16, INT32, TINYINT, UINT8, UINT16, BYTE, INT1:
+        return numberToLong(obj, cProfile);
       default:
-        return LONG_NULL;
+        throw new IllegalStateException("DType " + dType + " of column " + cProfile.getColName()
+                                            + " is not a long column");
     }
+  }
+
+  private static long numberToLong(Object obj, CProfile cProfile) {
+    if (obj instanceof Long l) {
+      return l;
+    }
+    if (obj instanceof BigInteger bi) {
+      try {
+        return bi.longValueExact();
+      } catch (ArithmeticException e) {
+        throw new IllegalArgumentException("Value " + bi + " of column " + cProfile.getColName()
+                                             + " does not fit into BIGINT", e);
+      }
+    }
+    if (ClickHouseHelper.checkUnsigned(obj.getClass().getName())) {
+      return ClickHouseHelper.invokeMethod(obj, "longValue", Long.class);
+    }
+    if (obj instanceof Number n) {
+      return n.longValue();
+    }
+    if (obj instanceof String s) {
+      if (s.isBlank()) {
+        return LONG_NULL;
+      }
+      try {
+        return new BigDecimal(s.trim()).longValueExact();
+      } catch (ArithmeticException | NumberFormatException e) {
+        throw new IllegalArgumentException("Cannot parse '" + s + "' as BIGINT for column "
+                                               + cProfile.getColName(), e);
+      }
+    }
+    throw cannotConvert(obj, cProfile, "long");
   }
 
   public static float convertRawToFloat(Object obj,
@@ -286,20 +370,16 @@ public class Mapper {
     if (obj == null) {
       return FLOAT_NULL;
     }
-
     switch (cProfile.getCsType().getDType()) {
-      case FLOAT32:
-      case FLOAT4:
-      case REAL:
-      case FLOAT:
+      case FLOAT32, FLOAT4, REAL, FLOAT, FLOAT64, FLOAT8, DOUBLE, DOUBLE_PRECISION, NUMBER,
+           DECIMAL, NUMERIC, DEC, MONEY, SMALLMONEY:
         if (obj instanceof Number n) {
           return n.floatValue();
         }
-        log.warn("convertRawToFloat: unexpected type {} for column {}, returning FLOAT_NULL",
-                 obj.getClass().getName(), cProfile.getColName());
-        return FLOAT_NULL;
+        throw cannotConvert(obj, cProfile, "float");
       default:
-        return FLOAT_NULL;
+        throw new IllegalStateException("DType " + cProfile.getCsType().getDType()
+                                            + " of column " + cProfile.getColName() + " is not a float column");
     }
   }
 
@@ -308,27 +388,16 @@ public class Mapper {
     if (obj == null) {
       return DOUBLE_NULL;
     }
-
     switch (cProfile.getCsType().getDType()) {
-      case FLOAT64:
-      case FLOAT8:
-      case DOUBLE:
-      case DOUBLE_PRECISION:
-        return ((Number) obj).doubleValue();
-      case MONEY:
-      case FLOAT:
-      case DECIMAL:
-      case NUMERIC:
-      case SMALLMONEY:
-        if (obj instanceof BigDecimal bd) {
-          return bd.doubleValue();
-        } else if (obj instanceof Float fl) {
-          return fl.doubleValue();
-        } else {
-          return ((Number) obj).doubleValue();
+      case FLOAT64, FLOAT8, DOUBLE, DOUBLE_PRECISION, MONEY, FLOAT, FLOAT32, FLOAT4, REAL,
+           DECIMAL, NUMERIC, DEC, SMALLMONEY, NUMBER:
+        if (obj instanceof Number n) {
+          return n.doubleValue();
         }
+        throw cannotConvert(obj, cProfile, "double");
       default:
-        return DOUBLE_NULL;
+        throw new IllegalStateException("DType " + cProfile.getCsType().getDType()
+                                            + " of column " + cProfile.getColName() + " is not a double column");
     }
   }
 
@@ -338,104 +407,134 @@ public class Mapper {
       return STRING_NULL;
     }
 
-    switch (cProfile.getCsType().getDType()) {
-      case ENUM8:
-      case ENUM16:
-      case FIXEDSTRING:
-      case BPCHAR:
-      case NAME:
-      case TEXT:
-      case NTEXT:
-      case VARCHAR:
-      case NVARCHAR2:
-      case VARCHAR2:
-      case NVARCHAR:
-      case NULLABLE:
-      case SET:
-        return String.valueOf(obj);
+    DataType dType = cProfile.getCsType().getDType();
+    switch (dType) {
+      case ENUM8, ENUM16, FIXEDSTRING, BPCHAR, NAME, NTEXT, VARCHAR, NVARCHAR2, VARCHAR2,
+           NVARCHAR, NULLABLE, SET, STRING, UNIQUEIDENTIFIER, SYSNAME, NCHAR, CHAR:
+        return stripChars(obj, dType);
       case ARRAY:
         if (obj.getClass().isArray()) {
           return arrayToString(obj);
         }
-        return String.valueOf(obj);
-      case MAP:
-        if (obj instanceof LinkedHashMap map) {
-          return String.valueOf(map);
-        } else {
-          Map<?, ?> mapValue = (Map<?, ?>) obj;
-          return String.valueOf(mapValue);
+        if (obj instanceof java.sql.Array sqlArray) {
+          try {
+            return arrayToString(sqlArray.getArray());
+          } catch (SQLException e) {
+            throw new RuntimeException("Failed to read java.sql.Array for column " + cProfile.getColName(), e);
+          }
         }
+        if (obj instanceof Collection<?> collection) {
+          return arrayToString(collection.toArray());
+        }
+        return valueOf(obj);
+      case MAP:
+        if (obj instanceof Map<?, ?> mapValue) {
+          return valueOf(mapValue);
+        }
+        return valueOf(obj);
       case IPV4:
-        Inet4Address inet4Address = (Inet4Address) obj;
-        return inet4Address.getHostAddress();
+        return obj instanceof Inet4Address inet4Address ? inet4Address.getHostAddress() : valueOf(obj);
       case IPV6:
-        Inet6Address inet6Address = (Inet6Address) obj;
-        return inet6Address.getHostAddress();
-      case NCHAR:
-      case CHAR:
-      case SYSNAME:
-        String v = String.valueOf(obj);
-        return v.trim();
+        return obj instanceof Inet6Address inet6Address ? inet6Address.getHostAddress() : valueOf(obj);
       case OID:
         return valueOf(obj);
-      case INT2:
-      case INT4:
-      case INT8:
-      case TINYINT:
-        Number intVal = (Number) obj;
-        return valueOf(intVal.intValue());
-      case FLOAT4:
-      case REAL:
-      case FLOAT8:
-      case FLOAT32:
-        if (obj instanceof Float floatObj) {
-          return valueOf(floatObj);
-        } else if (obj instanceof Double doubleObj) {
-          return valueOf(doubleObj.floatValue());
-        }
-        return valueOf(obj);
-      case FLOAT64:
-      case DOUBLE:
-      case DOUBLE_PRECISION:
-        Number dbl = (Number) obj;
-        return valueOf(dbl.doubleValue());
-      case NUMBER:
-        return valueOf(obj);
-      case NCLOB:
-      case CLOB:
-        Clob clobVal = (Clob) obj;
-        try {
-          return clobVal.getSubString(1, (int) clobVal.length());
-        } catch (SQLException e) {
-          log.info("No data found while clob processing");
-          return "No clob data";
-        }
-      case BOOL:
-        if (obj instanceof Boolean b) {
-          return b.toString();
-        }
-        return String.valueOf(obj);
-      case STRING:
-      case UNIQUEIDENTIFIER:
-        return String.valueOf(obj);
+      case INT2, INT4, INT8, TINYINT, UINT8, UINT16, INT16, INT32, INT1, BYTE,
+           SERIAL, SMALLSERIAL, BIGSERIAL, INTEGER, SMALLINT, INT, BIGINT, UINT32,
+           INT64, LONG, INT128, INT256:
+        return formatLong(obj, dType);
+      case UINT64:
+        return obj instanceof Number n ? Long.toUnsignedString(n.longValue()) : valueOf(obj);
+      case FLOAT4, REAL, FLOAT32, FLOAT, FLOAT64, FLOAT8, DOUBLE, DOUBLE_PRECISION:
+        return obj instanceof Float f ? valueOf(f) : numberToPlainString(obj);
+      case DECIMAL, NUMERIC, DEC, MONEY, SMALLMONEY, NUMBER:
+        return numberToPlainString(obj);
+      case NCLOB, CLOB, TEXT:
+        return lobToString(obj, cProfile);
+      case BOOL, BOOLEAN:
+        // same textual form as the dictionary path (encodeInt): 1/0, not true/false
+        return obj instanceof Boolean b ? (b ? "1" : "0") : valueOf(obj);
       case UUID:
-        if (obj instanceof UUID u) {
-          return u.toString();
+        return obj instanceof UUID u ? u.toString() : valueOf(obj);
+      case RAW, BYTEA, BINARY, VARBINARY:
+        if (obj instanceof byte[] bytes) {
+          return bytesToString(bytes, dType);
         }
-        return String.valueOf(obj);
-      case RAW:
-      case BYTEA:
-      case BINARY:
-      case VARBINARY:
-        if (obj instanceof byte[]) {
-          return new String((byte[]) obj, StandardCharsets.UTF_8);
+        if (obj instanceof Blob blob) {
+          return bytesToString(blobToBytes(blob, cProfile), dType);
         }
-        return String.valueOf(obj);
+        return valueOf(obj);
       case JSONB, POINT, INTERVAL, TIMESTAMPTZ, TIMESTAMP:
-        return obj.toString();
+        return valueOf(obj);
       default:
-        return String.valueOf(obj);
+        return valueOf(obj);
     }
+  }
+
+  /** CHAR-like values are stored without trailing blanks on both RAW and dictionary paths. */
+  private static String stripChars(Object obj, DataType dType) {
+    String v = valueOf(obj);
+    return (dType == DataType.CHAR || dType == DataType.NCHAR || dType == DataType.SYSNAME || dType == DataType.BPCHAR)
+        ? v.stripTrailing() : v;
+  }
+
+  private static String formatLong(Object obj, DataType dType) {
+    if (obj instanceof Long || obj instanceof Integer || obj instanceof Short || obj instanceof Byte) {
+      return valueOf(obj);
+    }
+    return numberToPlainString(obj);
+  }
+
+  /** {@code BigDecimal.toString()} may yield {@code 1E+3}; the plain form is stable for equality filters. */
+  private static String numberToPlainString(Object obj) {
+    if (obj instanceof BigDecimal bd) {
+      return bd.toPlainString();
+    }
+    if (obj instanceof BigInteger || obj instanceof Long || obj instanceof Integer
+        || obj instanceof Short || obj instanceof Byte || obj instanceof Double || obj instanceof Float) {
+      return valueOf(obj);
+    }
+    if (obj instanceof Number n) {
+      return valueOf(n);
+    }
+    return valueOf(obj);
+  }
+
+  /** Binary columns are stored as Base64 so that distinct byte sequences stay distinct. */
+  public static String bytesToString(byte[] bytes, DataType dType) {
+    if (dType != null && dType.getGroup() == DTGroup.BINARY) {
+      return Base64.getEncoder().encodeToString(bytes);
+    }
+    return new String(bytes, StandardCharsets.UTF_8);
+  }
+
+  public static String lobToString(Object obj, CProfile cProfile) {
+    if (obj instanceof Clob clob) {
+      try {
+        return clob.getSubString(1, (int) clob.length());
+      } catch (SQLException e) {
+        throw new RuntimeException("Failed to read Clob for column " + cProfile.getColName(), e);
+      }
+    }
+    if (obj instanceof Blob blob) {
+      return new String(blobToBytes(blob, cProfile), StandardCharsets.UTF_8);
+    }
+    if (obj instanceof byte[] bytes) {
+      return new String(bytes, StandardCharsets.UTF_8);
+    }
+    return valueOf(obj);
+  }
+
+  private static byte[] blobToBytes(Blob blob, CProfile cProfile) {
+    try {
+      return blob.getBytes(1, (int) blob.length());
+    } catch (SQLException e) {
+      throw new RuntimeException("Failed to read Blob for column " + cProfile.getColName(), e);
+    }
+  }
+
+  private static IllegalArgumentException cannotConvert(Object obj, CProfile cProfile, String target) {
+    return new IllegalArgumentException("Cannot encode " + obj.getClass().getName() + " (" + obj
+                                            + ") as " + target + " column " + cProfile.getColName());
   }
 
   public static int getColumnCount(List<CProfile> cProfiles,
