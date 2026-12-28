@@ -1033,6 +1033,7 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
     }
 
     Set<String> distinctSet = new LinkedHashSet<>();
+    CType cType = cProfile.getCsType().getCType();
     byte tableId = metaModelApi.getTableId(tableName);
     int tsColId = tsProfile.getColId();
 
@@ -1079,7 +1080,7 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
           } else if (DataType.ARRAY.equals(dataType)) {
             processArrayValueForDistinct(v, distinctSet, cProfile, compositeFilter);
           } else {
-            distinctSet.add(v);
+            distinctSet.add(formatFloatingPoint(v, cType));
           }
         }
       }
@@ -1090,7 +1091,6 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
 
     List<String> resultList = new ArrayList<>(distinctSet);
 
-    CType cType = cProfile.getCsType().getCType();
     if (cType == CType.FLOAT || cType == CType.DOUBLE) {
       resultList.sort(Comparator.comparingDouble(Double::parseDouble));
     } else if (cType == CType.INT || cType == CType.LONG) {
