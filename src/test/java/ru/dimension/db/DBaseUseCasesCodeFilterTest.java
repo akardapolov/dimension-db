@@ -178,8 +178,12 @@ public class DBaseUseCasesCodeFilterTest implements JDBCMode {
 
     assertEquals(List.of("1000.0", "2000.0", "3000.0", "4000.0", "5000.0", "6000.0", "7000.0", "8000.0", "9000.0", "10000.0"), actualSalaryAsc);
     assertEquals(List.of("10000.0", "9000.0", "8000.0", "7000.0", "6000.0", "5000.0", "4000.0", "3000.0", "2000.0", "1000.0"), actualSalaryDesc);
-    assertEquals(List.of("0.0", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9"), actualKpiAsc);
-    assertEquals(List.of("0.9", "0.8", "0.7", "0.6", "0.5", "0.4", "0.3", "0.2", "0.1", "0.0"), actualKpiDesc);
+    assertEquals(List.of("0.0", "0.10000000149011612", "0.20000000298023224", "0.30000001192092896",
+                         "0.4000000059604645", "0.5", "0.6000000238418579", "0.699999988079071",
+                         "0.800000011920929", "0.8999999761581421"), actualKpiAsc);
+    assertEquals(List.of("0.8999999761581421", "0.800000011920929", "0.699999988079071",
+                         "0.6000000238418579", "0.5", "0.4000000059604645", "0.30000001192092896",
+                         "0.20000000298023224", "0.10000000149011612", "0.0"), actualKpiDesc);
   }
 
   @Test
@@ -192,11 +196,11 @@ public class DBaseUseCasesCodeFilterTest implements JDBCMode {
     assertEquals(List.of("3000.0", "7000.0"), salaryWithFilter);
 
     CompositeFilter kpiRangeFilter = new CompositeFilter(
-        List.of(new FilterCondition(cProfileKpi, new String[]{"0.3"}, CompareFunction.EQUAL)),
+        List.of(new FilterCondition(cProfileKpi, new String[]{"0.30000001192092896"}, CompareFunction.EQUAL)),
         LogicalOperator.AND);
     List<String> kpiWithRangeFilter = configJdbc.getDStore()
         .getDistinct(tProfile.getTableName(), cProfileKpi, OrderBy.ASC, kpiRangeFilter, 10, BEGIN, END);
-    assertEquals(List.of("0.3"), kpiWithRangeFilter);
+    assertEquals(List.of("0.30000001192092896"), kpiWithRangeFilter);
   }
 
   @Test

@@ -41,7 +41,7 @@ public class RawPgSqlImpl extends QueryJdbcApi implements RawDAO {
     this.metaModelApi = metaModelApi;
 
     this.databaseDialect = new PgSqlDialect();
-    this.primaryIndex = new HashMap<>();
+    this.primaryIndex = new java.util.concurrent.ConcurrentHashMap<>();
   }
 
   @Override
@@ -348,12 +348,8 @@ public class RawPgSqlImpl extends QueryJdbcApi implements RawDAO {
     checkDataType(cProfile, "BYTEA");
     checkDataType(cProfile, "LOB");
 
-    if (compositeFilter != null && !compositeFilter.getConditions().isEmpty()) {
-      return getDistinctCommon(tableName, tsCProfile, cProfile, orderBy,
-                               compositeFilter, limit, begin, end, databaseDialect);
-    } else {
-      return getDistinctCommon(tableName, tsCProfile, cProfile, orderBy, limit, begin, end, databaseDialect);
-    }
+    return getDistinctCommon(tableName, tsCProfile, cProfile, orderBy,
+                             compositeFilter, limit, begin, end, databaseDialect);
   }
 
   @Override
@@ -373,7 +369,7 @@ public class RawPgSqlImpl extends QueryJdbcApi implements RawDAO {
                                           long end,
                                           int fetchSize,
                                           List<CProfile> cProfiles) {
-    return getBatchResultSetCommon(tableName, begin, end, fetchSize, cProfiles, databaseDialect);
+    return getBatchResultSetCommon(tableName, begin, end, fetchSize, cProfiles, databaseDialect, metaModelApi);
   }
 
   private long getFirstBlockIdLocal(byte tableId,

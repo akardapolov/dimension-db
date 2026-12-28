@@ -38,7 +38,7 @@ public class RawJdbcImpl extends QueryJdbcApi implements RawDAO {
     super(basicDataSource);
     this.metaModelApi = metaModelApi;
     this.databaseDialect = databaseDialect;
-    this.primaryIndex = new HashMap<>();
+    this.primaryIndex = new java.util.concurrent.ConcurrentHashMap<>();
   }
 
   @Override
@@ -344,12 +344,8 @@ public class RawJdbcImpl extends QueryJdbcApi implements RawDAO {
                                   long end) {
     checkDataType(cProfile, "LOB");
 
-    if (compositeFilter != null && !compositeFilter.getConditions().isEmpty()) {
-      return getDistinctCommon(tableName, tsCProfile, cProfile, orderBy,
-                               compositeFilter, limit, begin, end, databaseDialect);
-    } else {
-      return getDistinctCommon(tableName, tsCProfile, cProfile, orderBy, limit, begin, end, databaseDialect);
-    }
+    return getDistinctCommon(tableName, tsCProfile, cProfile, orderBy,
+                             compositeFilter, limit, begin, end, databaseDialect);
   }
 
   @Override
@@ -368,7 +364,7 @@ public class RawJdbcImpl extends QueryJdbcApi implements RawDAO {
                                           long end,
                                           int fetchSize,
                                           List<CProfile> cProfiles) {
-    return getBatchResultSetCommon(tableName, begin, end, fetchSize, cProfiles, databaseDialect);
+    return getBatchResultSetCommon(tableName, begin, end, fetchSize, cProfiles, databaseDialect, metaModelApi);
   }
 
   private long getLastBlockIdLocal(byte tableId,

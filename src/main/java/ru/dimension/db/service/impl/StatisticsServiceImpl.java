@@ -41,24 +41,29 @@ public class StatisticsServiceImpl implements StatisticsService {
 
     return history.getLastAdded();
   }
+  @Override
   public Integer getLastAnalyzedColId(byte tableId) {
     return lastAnalyzedColIdMap.get(tableId);
   }
 
+  @Override
   public void setLastAnalyzedColId(byte tableId, int colId) {
     lastAnalyzedColIdMap.put(tableId, colId);
   }
 
+  @Override
   public void updateSType(byte tableId, int colId, SType sType) {
     stats.computeIfAbsent(tableId, k -> new ConcurrentHashMap<>())
         .computeIfAbsent(colId, k -> new STypeCircularBuffer(HISTORY_SIZE))
         .add(sType);
   }
 
+  @Override
   public boolean isFullPassDone(byte tableId) {
     return fullPassDoneMap.getOrDefault(tableId, false);
   }
 
+  @Override
   public void setFullPassDone(byte tableId) {
     fullPassDoneMap.put(tableId, true);
   }
@@ -79,20 +84,31 @@ public class StatisticsServiceImpl implements StatisticsService {
     }
 
     void add(SType sType) {
-      buffer[tail] = sType.getKey();
-      tail = (tail + 1) % capacity;
+      synchronized (this) {
+        buffer[tail] = sType.getKey();
+        tail = (tail + 1) % capacity;
 
-      if (count < capacity) {
-        count++;
-      } else {
-        head = (head + 1) % capacity;
+        if (count < capacity) {
+          count++;
+        } else {
+          head = (head + 1) % capacity;
+        }
       }
     }
 
     SType getLastAdded() {
-      if (count == 0) throw new IllegalStateException("Buffer is empty");
-      int lastIndex = (tail - 1 + capacity) % capacity;
-      return SType.values()[buffer[lastIndex] - 1];
+      synchronized (this) {
+        if (count == 0) throw new IllegalStateException("Buffer is empty");
+        int lastIndex = (tail - 1 + capacity) % capacity;
+        // P3: decode by key, not by enum ordinal
+        byte key = buffer[lastIndex];
+        for (SType sType : SType.values()) {
+          if (sType.getKey() == key) {
+            return sType;
+          }
+        }
+        throw new IllegalStateException("Unknown SType key: " + key);
+      }
     }
 
     boolean isEmpty() {

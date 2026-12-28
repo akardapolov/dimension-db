@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
+import lombok.Builder.Default;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import lombok.experimental.Accessors;
@@ -22,7 +23,7 @@ import ru.dimension.db.model.profile.table.TType;
 @Builder(toBuilder = true)
 public class MetaModel implements Serializable {
 
-  private Map<String, TableMetadata> metadata = new HashMap<>();
+  @Default private Map<String, TableMetadata> metadata = new HashMap<>();
 
   @AllArgsConstructor
   @NoArgsConstructor
@@ -31,11 +32,11 @@ public class MetaModel implements Serializable {
   @Builder(toBuilder = true)
   public static class TableMetadata implements Serializable {
     private Byte tableId;
-    private TType tableType = TType.TIME_SERIES;
-    private IType indexType = IType.GLOBAL;
-    private AType analyzeType = AType.ON_LOAD;
-    private BType backendType = BType.BERKLEYDB;
-    private Boolean compression = Boolean.FALSE;
+    @Default private TType tableType = TType.TIME_SERIES;
+    @Default private IType indexType = IType.GLOBAL;
+    @Default private AType analyzeType = AType.ON_LOAD;
+    @Default private BType backendType = BType.BERKLEYDB;
+    @Default private Boolean compression = Boolean.FALSE;
     private List<CProfile> cProfiles;
   }
 }

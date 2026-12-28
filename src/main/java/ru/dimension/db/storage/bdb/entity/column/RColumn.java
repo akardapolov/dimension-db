@@ -19,6 +19,7 @@ public class RColumn {
   @PrimaryKey
   private ColumnKey columnKey;
 
+  @Builder.Default
   private CompressType compressionType = CompressType.NONE;
 
   private byte[] dataByte;

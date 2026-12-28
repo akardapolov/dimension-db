@@ -4,10 +4,9 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
-import lombok.extern.log4j.Log4j2;
 
-@Log4j2
-public class DateHelper {
+public final class DateHelper {
+
   public static final DateTimeFormatter FORMATTER = DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm:ss");
 
   private DateHelper() {}
@@ -16,11 +15,17 @@ public class DateHelper {
     return dateTime.format(FORMATTER);
   }
 
-  public static String format(int longDate) {
-    return LocalDateTime.ofInstant(Instant.ofEpochSecond(longDate), ZoneId.systemDefault()).format(FORMATTER);
+  /** @param epochSeconds seconds since 1970-01-01T00:00:00Z */
+  public static String formatEpochSeconds(long epochSeconds) {
+    return format(Instant.ofEpochSecond(epochSeconds));
   }
 
+  /** @param epochMilli milliseconds since 1970-01-01T00:00:00Z */
   public static String format(long epochMilli) {
-    return LocalDateTime.ofInstant(Instant.ofEpochMilli(epochMilli), ZoneId.systemDefault()).format(FORMATTER);
+    return format(Instant.ofEpochMilli(epochMilli));
+  }
+
+  private static String format(Instant instant) {
+    return LocalDateTime.ofInstant(instant, ZoneId.systemDefault()).format(FORMATTER);
   }
 }

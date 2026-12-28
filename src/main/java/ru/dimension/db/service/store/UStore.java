@@ -7,7 +7,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
-import lombok.EqualsAndHashCode;
 import lombok.Getter;
 import ru.dimension.db.exception.EnumByteExceedException;
 import ru.dimension.db.model.profile.CProfile;
@@ -20,7 +19,6 @@ import ru.dimension.db.storage.helper.EnumHelper;
 import ru.dimension.db.util.CachedLastLinkedHashMap;
 
 @Getter
-@EqualsAndHashCode(callSuper = true)
 public class UStore extends CommonServiceApi {
 
   private final Converter converter;
@@ -31,6 +29,9 @@ public class UStore extends CommonServiceApi {
   private final Map<Integer, CachedLastLinkedHashMap<Integer, Byte>> enumDictionaries;
 
   private final Map<Integer, LFUCache> conversionCacheMap;
+
+  /** Number of rows added so far (max row index + 1). */
+  private int rowCount;
 
   public UStore(Converter converter) {
     this(converter, null);
@@ -47,6 +48,10 @@ public class UStore extends CommonServiceApi {
   }
 
   public void addColumn(CProfile cProfile, SType sType) {
+    if (sType == null) {
+      throw new IllegalArgumentException(
+          "Storage type must be set for column " + cProfile.getColName() + " (colId=" + cProfile.getColId() + ")");
+    }
     int colId = cProfile.getColId();
     if (storageTypeMap.containsKey(colId)) {
       throw new IllegalArgumentException("Column already exists: " + colId);
@@ -78,9 +83,10 @@ public class UStore extends CommonServiceApi {
   }
 
   public void add(CProfile cProfile, int iR, Object currObject) {
+    rowCount = Math.max(rowCount, iR + 1);
     int colId = cProfile.getColId();
     SType sType = storageTypeMap.get(colId);
-    CType cType = Mapper.isCType(cProfile);
+    CType cType = Mapper.storedCType(cProfile);
 
     if (sType == SType.RAW) {
       Object value = convertRawValue(currObject, cProfile, cType);
@@ -122,6 +128,45 @@ public class UStore extends CommonServiceApi {
     columnData.add(iR, value);
   }
 
+  /**
+    * Re-stores the already added rows of the column in the given storage type. Used when a
+    * batch is appended to an existing block: every column must keep the storage type the
+    * block was written with, otherwise the two formats would diverge inside one block.
+    *
+    * @throws IllegalStateException when the column cannot be converted (non-integer column or
+    *     the ENUM dictionary would exceed the byte range)
+    */
+  public void forceStorageType(CProfile cProfile, SType target) {
+    int colId = cProfile.getColId();
+    SType current = storageTypeMap.get(colId);
+    if (current == null) {
+      throw new IllegalArgumentException("Column is not initialized: " + colId);
+    }
+    if (current == target) {
+      return;
+    }
+    if (cProfile.getCsType().getCType() != CType.INT) {
+      throw new IllegalStateException(
+          "Cannot store column " + cProfile.getColName() + " (" + cProfile.getCsType().getCType()
+              + ") as " + target + ": only integer columns have a compressed storage type");
+    }
+    List<Integer> intValues = getIntegerListForColumn(colId, current, rowCount, cProfile);
+    if (intValues == null || intValues.size() != rowCount) {
+      throw new IllegalStateException(
+          "Cannot align rows of column " + cProfile.getColName() + " to change its storage type to " + target);
+    }
+    convertToNewStorage(colId, cProfile, target, intValues, Mapper.storedCType(cProfile));
+    if (storageTypeMap.get(colId) != target) {
+      // convertToNewStorage falls back to RAW when the ENUM dictionary overflows
+      removeColumn(cProfile);
+      addColumn(cProfile, current);
+      convertToNewStorage(colId, cProfile, current, intValues, Mapper.storedCType(cProfile));
+      throw new IllegalStateException(
+          "Cannot store column " + cProfile.getColName() + " as " + target
+              + ": more than 256 distinct values in the batch");
+    }
+  }
+
   private void insertEnumValue(int colId, int iR, int value, CProfile cProfile) {
     List<Byte> columnData = enumDataMap.get(colId);
     CachedLastLinkedHashMap<Integer, Byte> dictionary = enumDictionaries.get(colId);
@@ -145,7 +190,7 @@ public class UStore extends CommonServiceApi {
         if (intValue == null) {
           throw new IllegalStateException("Enum value not found for byte: " + b);
         }
-        rawData.add(convertIntToObject(value, cProfile));
+        rawData.add(convertIntToObject(intValue, cProfile));
       }
       rawData.add(iR, convertIntToObject(value, cProfile));
 
@@ -194,7 +239,7 @@ public class UStore extends CommonServiceApi {
         continue;
       }
 
-      CType cType = Mapper.isCType(cProfile);
+      CType cType = Mapper.storedCType(cProfile);
       List<Integer> intValues = getIntegerListForColumn(colId, currentType, totalRowCount, cProfile);
       if (intValues == null || intValues.size() != totalRowCount) continue;
 
@@ -297,12 +342,14 @@ public class UStore extends CommonServiceApi {
       CachedLastLinkedHashMap<Integer, Byte> dictionary = enumDictionaries.get(colId);
 
       dictionary.clear();
-      byte nextByte = 0;
+      // Codes must be issued from Byte.MIN_VALUE in insertion order, same as
+      // EnumHelper.getByteValue, so that EnumHelper.getIndexValue decodes them back.
+      byte nextByte = Byte.MIN_VALUE;
 
       try {
         for (int value : intValues) {
           if (!dictionary.containsKey(value)) {
-            if (nextByte == Byte.MAX_VALUE) {
+            if (dictionary.size() == 256) {
               throw new EnumByteExceedException("Byte limit exceeded");
             }
             dictionary.put(value, nextByte++);
@@ -357,13 +404,12 @@ public class UStore extends CommonServiceApi {
       sampleSize = (int) Math.ceil(totalRowCount * 0.01);
     }
 
-    int step = Math.max(1, totalRowCount / sampleSize);
     List<Integer> sampledValues = new ArrayList<>();
 
     try {
       if (currentType == SType.RAW) {
         List<Object> rawData = rawDataMap.get(colId);
-        for (int i = 0; i < totalRowCount; i += step) {
+        for (int i = 0; i < sampleSize; i++) {
           Object obj = rawData.get(i);
           int value = converter.convertRawToInt(obj, cProfile);
           sampledValues.add(value);
@@ -375,14 +421,14 @@ public class UStore extends CommonServiceApi {
         for (Map.Entry<Integer, Byte> e : dictionary.entrySet()) {
           reverseMap.put(e.getValue(), e.getKey());
         }
-        for (int i = 0; i < totalRowCount; i += step) {
+        for (int i = 0; i < sampleSize; i++) {
           byte b = enumData.get(i);
           Integer value = reverseMap.get(b);
           sampledValues.add(value != null ? value : 0);
         }
       } else if (currentType == SType.HISTOGRAM) {
         HEntry entry = histogramDataMap.get(colId);
-        for (int i = 0; i < totalRowCount; i += step) {
+        for (int i = 0; i < sampleSize; i++) {
           sampledValues.add(entry.getValueAtRow(i));
         }
       } else {
@@ -420,19 +466,23 @@ public class UStore extends CommonServiceApi {
     if (ndv > 0.5 * sampleSize) {
       return SType.RAW;
     } else {
-      return clusteringIndex >= 0.8 ? SType.HISTOGRAM : SType.ENUM;
+      SType result = clusteringIndex >= 0.8 ? SType.HISTOGRAM : SType.ENUM;
+      if (result == SType.ENUM && ndv > 256) {
+        return SType.RAW;
+      }
+      return result;
     }
   }
 
   private Object convertIntToObject(int value, CProfile cProfile) {
-    CType cType = Mapper.isCType(cProfile);
-
-    return switch (cType) {
-      case LONG -> converter.convertIntToLong(value, cProfile);
-      case FLOAT -> (float) converter.convertIntToDouble(value, cProfile);
+    if (value == Mapper.INT_NULL) {
+      return null;
+    }
+    return switch (converter.dictFor(cProfile.getCsType().getDType())) {
+      case STRING -> converter.convertIntToRaw(value, cProfile);
       case DOUBLE -> converter.convertIntToDouble(value, cProfile);
-      case STRING -> converter.convertRawToInt(value, cProfile);
-      default -> value;
+      case LONG -> converter.convertIntToLong(value, cProfile);
+      case NONE -> value;
     };
   }
 

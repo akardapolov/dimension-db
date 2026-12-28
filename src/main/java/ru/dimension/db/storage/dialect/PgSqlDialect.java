@@ -31,11 +31,11 @@ public class PgSqlDialect implements DatabaseDialect {
     String colName = tsCProfile.getColName();
 
     if (GroupFunction.COUNT.equals(groupFunction)) {
-      return "SELECT " + colName + ", COUNT(" + colName + ") ";
+      return "SELECT '" + colName + "', COUNT(*) ";
     } else if (GroupFunction.SUM.equals(groupFunction)) {
-      return "SELECT " + colName + ", SUM(" + colName + ") ";
+      return "SELECT '" + colName + "', SUM(" + colName + ") ";
     } else if (GroupFunction.AVG.equals(groupFunction)) {
-      return "SELECT " + colName + ", AVG(" + colName + ") ";
+      return "SELECT '" + colName + "', AVG(" + colName + ") ";
     } else {
       throw new RuntimeException("Not supported");
     }
@@ -132,12 +132,16 @@ public class PgSqlDialect implements DatabaseDialect {
       List<String> conditions = new ArrayList<>();
       for (FilterCondition condition : compositeFilter.getConditions()) {
         String conditionStr = buildCondition(condition);
-        conditions.add(conditionStr);
+        if (!conditionStr.isEmpty()) {
+          conditions.add(conditionStr);
+        }
       }
 
-      String joinOperator = compositeFilter.getOperator() == LogicalOperator.AND ? " AND " : " OR ";
-      whereClause.append(String.join(joinOperator, conditions))
-          .append(")");
+      if (!conditions.isEmpty()) {
+        String joinOperator = compositeFilter.getOperator() == LogicalOperator.AND ? " AND " : " OR ";
+        whereClause.append(String.join(joinOperator, conditions))
+            .append(")");
+      }
     }
 
     return whereClause.toString();
@@ -196,10 +200,13 @@ public class PgSqlDialect implements DatabaseDialect {
               .append(columnName).append(" = '')");
         }
       } else {
-        String escapedValue = value.trim().replace("'", "''").replace("\\", "\\\\");
+        String escapedValue = value.trim().replace("'", "''");
         if (compareFunction == CompareFunction.CONTAIN) {
           conditionBuilder.append("LOWER(").append(columnName).append(") ILIKE '%")
               .append(escapedValue.toLowerCase()).append("%'");
+        } else if (isNumericType(filterProfile)) {
+          conditionBuilder.append("LOWER(CAST(").append(columnName)
+              .append(" AS TEXT)) ILIKE '%").append(escapedValue.toLowerCase()).append("%'");
         } else {
           conditionBuilder.append(columnName).append(" = '").append(escapedValue).append("'");
         }
@@ -229,10 +236,14 @@ public class PgSqlDialect implements DatabaseDialect {
       } else {
         String formattedValue = filterValue.trim();
         if (CompareFunction.CONTAIN.equals(compareFunction)) {
-          formattedValue = "%" + formattedValue.toLowerCase() + "%";
-          condition = "LOWER(" + columnName + ") ILIKE '" + formattedValue.replace("'", "''").replace("\\", "\\\\") + "'";
+          String pattern = formattedValue.toLowerCase().replace("'", "''");
+          if (isNumeric) {
+            condition = "LOWER(CAST(" + columnName + " AS TEXT)) ILIKE '%" + pattern + "%'";
+          } else {
+            condition = "LOWER(" + columnName + ") ILIKE '%" + pattern + "%'";
+          }
         } else {
-          condition = columnName + " = '" + formattedValue.replace("'", "''").replace("\\", "\\\\") + "'";
+          condition = columnName + " = '" + formattedValue.replace("'", "''") + "'";
         }
       }
       if (!filterClause.isEmpty()) {

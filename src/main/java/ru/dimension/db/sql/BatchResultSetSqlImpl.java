@@ -164,21 +164,38 @@ public class BatchResultSetSqlImpl extends CommonServiceApi implements BatchResu
       }
 
       while (rs.next()) {
+        List<Object> row = new ArrayList<>(cProfiles.size());
+        long tsValue = Long.MIN_VALUE;
+
         for (int i = 0; i < cProfiles.size(); i++) {
           CProfile cProfile = cProfiles.get(i);
           Object cellValue = rs.getObject(cProfile.getColName());
 
           if (cProfile.getCsType().getCType().equals(CType.STRING)) {
-            tableColFormatData.get(i).add(convertRawToString(cellValue, cProfile));
+            row.add(convertRawToString(cellValue, cProfile));
           } else {
-            tableColFormatData.get(i).add(cellValue);
+            row.add(cellValue);
           }
 
           if (cProfiles.get(i).getColName().equals(tsCProfile.get().getColName())) {
-            long value = convertRawToLong(cellValue, tsCProfile.get());
-            pointerLocal.set(Map.entry(value, fetchCounter.incrementAndGet()));
+            tsValue = convertRawToLong(cellValue, tsCProfile.get());
           }
         }
+
+        if (tsValue > end) {
+          isNext = false;
+          break;
+        }
+        // Beginning of the range: skip rows before `begin` when they slipped in
+        if (tsValue < begin) {
+          continue;
+        }
+
+        for (int i = 0; i < cProfiles.size(); i++) {
+          tableColFormatData.get(i).add(row.get(i));
+        }
+
+        pointerLocal.set(Map.entry(tsValue, fetchCounter.incrementAndGet()));
 
         if (fetchCounter.get() >= fetchSize) {
           break;

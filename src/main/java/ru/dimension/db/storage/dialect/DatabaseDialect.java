@@ -56,6 +56,20 @@ public interface DatabaseDialect {
 
   String getLimitClass(Integer fetchSize);
 
+  /**
+    * Whether the clause produced by {@link #getLimitClass(Integer)} is OFFSET/FETCH based and
+    * therefore requires an {@code ORDER BY} (SQL Server, Oracle). When true, paged sub-selects
+    * get {@link #getOrderByForOffset()}.
+    */
+  default boolean limitClauseRequiresOrderBy() {
+    return false;
+  }
+
+  /** Deterministic no-op ordering used for OFFSET/FETCH paging without a real sort order. */
+  default String getOrderByForOffset() {
+    return " ORDER BY (SELECT NULL) ";
+  }
+
   String getOffsetClass(int offset);
 
   void setDateTime(CProfile tsCProfile,

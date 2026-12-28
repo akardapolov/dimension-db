@@ -29,11 +29,11 @@ public class FirebirdDialect implements DatabaseDialect {
     String colName = cProfile.getColName();
     // Fix: Quote the "value" alias as it's a reserved keyword in Firebird.
     if (GroupFunction.COUNT.equals(groupFunction)) {
-      return "SELECT " + colName + ", COUNT(*) AS \"value\" ";
+      return "SELECT '" + colName + "', COUNT(*) AS \"value\" ";
     } else if (GroupFunction.SUM.equals(groupFunction)) {
-      return "SELECT " + colName + ", SUM(" + colName + ") AS \"value\" ";
+      return "SELECT '" + colName + "', SUM(" + colName + ") AS \"value\" ";
     } else if (GroupFunction.AVG.equals(groupFunction)) {
-      return "SELECT " + colName + ", AVG(" + colName + ") AS \"value\" ";
+      return "SELECT '" + colName + "', AVG(" + colName + ") AS \"value\" ";
     } else {
       throw new RuntimeException("Unsupported group function: " + groupFunction);
     }
@@ -81,7 +81,9 @@ public class FirebirdDialect implements DatabaseDialect {
   @Override
   public String getOffsetClass(int offset) {
     if (offset > 0) {
-      return " TO " + (offset + Integer.MAX_VALUE);
+      throw new UnsupportedOperationException(
+          "Firebird paging must use ROWS <start> TO <end> (see getLimitClass); "
+              + "standalone offset is not supported: " + offset);
     }
     return "";
   }
@@ -119,12 +121,16 @@ public class FirebirdDialect implements DatabaseDialect {
       List<String> conditions = new ArrayList<>();
       for (FilterCondition condition : compositeFilter.getConditions()) {
         String conditionStr = buildCondition(condition);
-        conditions.add(conditionStr);
+        if (!conditionStr.isEmpty()) {
+          conditions.add(conditionStr);
+        }
       }
 
-      String joinOperator = compositeFilter.getOperator() == LogicalOperator.AND ? " AND " : " OR ";
-      whereClause.append(String.join(joinOperator, conditions))
-          .append(")");
+      if (!conditions.isEmpty()) {
+        String joinOperator = compositeFilter.getOperator() == LogicalOperator.AND ? " AND " : " OR ";
+        whereClause.append(String.join(joinOperator, conditions))
+            .append(")");
+      }
     }
 
     return whereClause.toString();

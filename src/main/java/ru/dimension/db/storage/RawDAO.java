@@ -136,16 +136,28 @@ public interface RawDAO {
 
   Metadata getMetadata(MetadataKey metadataKey);
 
+  /**
+   * Block that may have started before {@code blockId} and therefore may hold rows of the
+   * requested range: the greatest block id {@code <= blockId} (inclusive), {@code 0} when none.
+   * Callers looking for the block preceding {@code begin} pass {@code begin - 1}.
+   */
   long getPreviousBlockId(byte tableId,
                           long blockId);
 
+  /** Smallest block id in [{@code begin}, {@code end}]; {@code Long.MAX_VALUE} when there is none. */
   long getFirstBlockId(byte tableId,
                        int tsColId,
                        long begin,
                        long end);
 
+  /** Greatest block id of the table; {@code 0} when the table is empty. */
   long getLastBlockId(byte tableId);
 
+  /**
+   * Greatest timestamp found in [{@code begin}, {@code end}], {@code 0} when there are no rows.
+   * The block that started before {@code begin} but holds rows inside the range is considered
+   * as well. Despite the name, the returned value is a timestamp, not a block id.
+   */
   long getLastBlockId(byte tableId,
                       int tsColId,
                       long begin,

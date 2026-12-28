@@ -16,6 +16,14 @@ import ru.dimension.db.model.filter.LogicalOperator;
 
 public class GenericDialect implements DatabaseDialect {
 
+  /**
+    * Literal escaping for the generic RDBMS family. Backslashes are doubled as well because
+    * MySQL (served by this dialect) treats {@code \' } as an escaped quote inside literals.
+    */
+  private static String escapeLiteral(String value) {
+    return value.replace("\\", "\\\\").replace("'", "''");
+  }
+
   @Override
   public String getSelectClassGantt(CProfile firstCProfile, CProfile secondCProfile) {
     String firstColName = firstCProfile.getColName();
@@ -27,11 +35,11 @@ public class GenericDialect implements DatabaseDialect {
   public String getSelectClassStacked(GroupFunction groupFunction, CProfile cProfile) {
     String colName = cProfile.getColName();
     if (GroupFunction.COUNT.equals(groupFunction)) {
-      return "SELECT " + colName + ", COUNT(*) AS value ";
+      return "SELECT '" + colName + "', COUNT(*) AS value ";
     } else if (GroupFunction.SUM.equals(groupFunction)) {
-      return "SELECT " + colName + ", SUM(" + colName + ") AS value ";
+      return "SELECT '" + colName + "', SUM(" + colName + ") AS value ";
     } else if (GroupFunction.AVG.equals(groupFunction)) {
-      return "SELECT " + colName + ", AVG(" + colName + ") AS value ";
+      return "SELECT '" + colName + "', AVG(" + colName + ") AS value ";
     } else {
       throw new RuntimeException("Unsupported group function: " + groupFunction);
     }
@@ -98,8 +106,8 @@ public class GenericDialect implements DatabaseDialect {
         String joinOperator =
             compositeFilter.getOperator() == LogicalOperator.AND ? " AND " : " OR ";
         whereClause.append(String.join(joinOperator, conditions));
+        whereClause.append(")");
       }
-      whereClause.append(")");
     }
 
     return whereClause.toString();
@@ -159,10 +167,10 @@ public class GenericDialect implements DatabaseDialect {
         if (CompareFunction.CONTAIN.equals(compareFunction)) {
           formattedValue = "%" + formattedValue.toLowerCase() + "%";
           condition = "LOWER(" + columnName + ") LIKE '"
-              + formattedValue.replace("'", "''") + "'";
+              + escapeLiteral(formattedValue) + "'";
         } else {
           condition = columnName + " = '"
-              + formattedValue.replace("'", "''") + "'";
+              + escapeLiteral(formattedValue) + "'";
         }
       }
       if (filterClause.length() > 0) {

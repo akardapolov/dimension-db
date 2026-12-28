@@ -149,8 +149,26 @@ public class DBaseMySQLPercentileTest extends AbstractBackendSQLTest {
     assertNotNull(percentile);
     assertTrue(percentile.containsKey("A"));
     assertTrue(percentile.containsKey("B"));
-    assertEquals(1.0, percentile.get("A"));
-    assertEquals(1.0, percentile.get("B"));
+    // 11 minute buckets (the last one is the 1 ms tail [end, end]): 5 ones and 6 zeros per key.
+    // Zero buckets are kept, nearest-rank median = sorted[5] = 0.
+    assertEquals(0.0, percentile.get("A"));
+    assertEquals(0.0, percentile.get("B"));
+  }
+
+  @Test
+  public void countWithP90MinuteGranularityReflectsNonEmptyBuckets()
+      throws BeginEndWrongOrderException, SqlColMetadataException {
+    List<StackedColumn> result = dStore.getStacked(tableName,
+                                                   profile("string_field"),
+                                                   GroupFunction.COUNT,
+                                                   PercentileFunction.P90,
+                                                   GranularityFunction.MINUTE,
+                                                   null,
+                                                   rangeBegin, rangeEnd);
+    assertEquals(1, result.size());
+    // sorted [0,0,0,0,0,0,1,1,1,1,1], index ceil(0.9 * 11) - 1 = 9 -> 1
+    assertEquals(1.0, result.getFirst().getKeyPercentile().get("A"));
+    assertEquals(1.0, result.getFirst().getKeyPercentile().get("B"));
   }
 
   @Test
@@ -163,12 +181,23 @@ public class DBaseMySQLPercentileTest extends AbstractBackendSQLTest {
                                                    GranularityFunction.HOUR,
                                                    null,
                                                    rangeBegin, rangeEnd);
-    assertTrue(result.stream()
-                   .anyMatch(c -> c.getKeyCount() != null && !c.getKeyCount().isEmpty()),
-               "Expected fallback to populate keyCount when buckets < 5");
-    assertTrue(result.stream()
-                   .allMatch(c -> c.getKeyPercentile() == null || c.getKeyPercentile().isEmpty()),
-               "Expected keyPercentile to remain empty in fallback path");
+    assertEquals(1, result.size());
+    assertEquals(Map.of("A", 5, "B", 5), result.getFirst().getKeyCount());
+    assertTrue(result.getFirst().getKeyPercentile().isEmpty(),
+               "keyPercentile must stay empty when buckets < 5");
+  }
+
+  @Test
+  public void countOnEmptyRangeReturnsEmptyList()
+      throws BeginEndWrongOrderException, SqlColMetadataException {
+    List<StackedColumn> result = dStore.getStacked(tableName,
+                                                   profile("string_field"),
+                                                   GroupFunction.COUNT,
+                                                   PercentileFunction.P50,
+                                                   GranularityFunction.MINUTE,
+                                                   null,
+                                                   rangeEnd + MINUTE_MS, rangeEnd + 2 * MINUTE_MS);
+    assertTrue(result.isEmpty());
   }
 
   @Test

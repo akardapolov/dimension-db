@@ -29,6 +29,8 @@ public class EnumHelper {
 
   public static int getIndexValue(int[] values,
                                   byte valueByte) {
-    return values[valueByte < 0 ? (valueByte + 128) : valueByte];
+    // Codes are issued sequentially starting from Byte.MIN_VALUE,
+    // so byte b maps to dictionary index b - Byte.MIN_VALUE for the whole 0..255 range.
+    return values[valueByte - Byte.MIN_VALUE];
   }
 }

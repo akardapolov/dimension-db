@@ -19,6 +19,7 @@ public class EColumn {
   @PrimaryKey
   private ColumnKey columnKey;
 
+  @Builder.Default
   private CompressType compressionType = CompressType.NONE;
 
   private int[] values;

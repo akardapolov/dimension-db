@@ -2,6 +2,8 @@ package ru.dimension.db.service.impl;
 
 import com.sleepycat.persist.EntityCursor;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LongSummaryStatistics;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -108,15 +110,18 @@ public class RawServiceImpl extends CommonServiceApi implements RawService {
     boolean getNextPointer = false;
 
     if (tsColId != -1) {
-      long prevBlockId = this.rawDAO.getPreviousBlockId(tableId, pointer.getKey());
+      long prevBlockId = pointer.getKey() > 0
+          ? this.rawDAO.getPreviousBlockId(tableId, pointer.getKey() - 1)
+          : 0;
       if (prevBlockId != pointer.getKey() & prevBlockId != 0) {
         isStarted = false;
 
         long[] timestamps = rawDAO.getRawLong(tableId, prevBlockId, tsColId);
 
         for (int i = 0; i < timestamps.length; i++) {
-          if (timestamps[i] == pointer.getKey()) {
+          if (timestamps[i] >= pointer.getKey()) {
             pointer = Map.entry(prevBlockId, i);
+            break;
           }
         }
       }
@@ -232,12 +237,11 @@ public class RawServiceImpl extends CommonServiceApi implements RawService {
 
       }
     } catch (Exception e) {
-      log.error(e.getMessage());
-      log.catching(e);
+      throw new RuntimeException("Failed to read column data for column "
+          + cProfile.getColName(), e);
     }
 
-    cursor.close();
-
+    // P3: cursor is managed by try-with-resources; no second close()
     return Map.entry(Map.entry(maxBlockId + 1, 0), columnData);
   }
 
@@ -278,7 +282,7 @@ public class RawServiceImpl extends CommonServiceApi implements RawService {
       throw new SqlColMetadataException("Timestamp column not defined..");
     }
 
-    long previousBlockId = this.rawDAO.getPreviousBlockId(tableId, begin);
+    long previousBlockId = begin > 0 ? this.rawDAO.getPreviousBlockId(tableId, begin - 1) : 0;
     Map.Entry<MetadataKey, MetadataKey> keyEntry = getMetadataKeyPair(tableId, begin, end, previousBlockId);
 
     List<BlockKeyTail> blockKeyTails = new ArrayList<>();
@@ -312,6 +316,14 @@ public class RawServiceImpl extends CommonServiceApi implements RawService {
               }
             }
           }
+          if (blockId < begin & tail > end) {
+            LongSummaryStatistics stats = Arrays.stream(timestamps)
+                .filter(ts -> ts >= begin && ts <= end)
+                .summaryStatistics();
+            if (stats.getCount() > 0) {
+              blockKeyTails.add(new BlockKeyTail(blockId, stats.getMax()));
+            }
+          }
         }
       }
     }
@@ -328,7 +340,7 @@ public class RawServiceImpl extends CommonServiceApi implements RawService {
 
     List<List<Object>> columnDataList = new ArrayList<>();
 
-    long previousBlockId = this.rawDAO.getPreviousBlockId(tableId, begin);
+    long previousBlockId = begin > 0 ? this.rawDAO.getPreviousBlockId(tableId, begin - 1) : 0;
     if (previousBlockId != begin & previousBlockId != 0) {
       this.computeRawDataBeginEnd(tableId, tsProfile, cProfiles, previousBlockId, begin, end, columnDataList);
     }
@@ -351,7 +363,7 @@ public class RawServiceImpl extends CommonServiceApi implements RawService {
 
     List<List<Object>> columnDataList = new ArrayList<>();
 
-    long previousBlockId = this.rawDAO.getPreviousBlockId(tableId, begin);
+    long previousBlockId = begin > 0 ? this.rawDAO.getPreviousBlockId(tableId, begin - 1) : 0;
     if (previousBlockId != begin & previousBlockId != 0) {
       this.computeRawDataBeginEnd(tableId, tsProfile, cProfiles, cProfileFilter, filter, previousBlockId, begin, end, columnDataList);
     }
@@ -381,23 +393,25 @@ public class RawServiceImpl extends CommonServiceApi implements RawService {
       if (cProfile.getCsType().isTimeStamp()) { // timestamp
         fillTimeSeriesColumnData(timestamps, begin, end, columnData);
 
-        columnDataListLocal.add(cProfiles.size() == 2 ? 0 : cProfile.getColId(), columnData);
+        columnDataListLocal.add(cProfiles.indexOf(cProfile), columnData);
       } else {
 
         MetadataKey metadataKey = MetadataKey.builder().tableId(tableId).blockId(blockId).build();
 
         SType sType = getSType(cProfile.getColId(), rawDAO.getMetadata(metadataKey));
 
+        CProfile effectiveProfile = cProfile;
         if (SType.ENUM.equals(sType) || SType.HISTOGRAM.equals(sType)) {
-          // Fix for BUG to pass DType to convertIntToRaw for ENUM and HISTOGRAM
-          cProfile.setColDbTypeName(cProfile.getCsType().getDType().getValue());
+          effectiveProfile = cProfile.toBuilder()
+              .colDbTypeName(cProfile.getCsType().getDType().getValue())
+              .build();
         }
 
-        String[] columValues = getStringArrayValues(rawDAO, enumDAO, histogramDAO, converter, tableId, cProfile, blockId, timestamps);
+        String[] columValues = getStringArrayValues(rawDAO, enumDAO, histogramDAO, converter, tableId, effectiveProfile, blockId, timestamps);
 
         fillColumnData(columValues, timestamps, begin, end, columnData);
 
-        columnDataListLocal.add(cProfiles.size() == 2 ? 1 : cProfile.getColId(), columnData);
+        columnDataListLocal.add(cProfiles.indexOf(cProfile), columnData);
       }
 
     });
@@ -441,19 +455,21 @@ public class RawServiceImpl extends CommonServiceApi implements RawService {
           fillTimeSeriesColumnDataFilter(indexSetFilter, timestamps, columnData);
         }
 
-        columnDataListLocal.add(cProfiles.size() == 2 ? 0 : cProfile.getColId(), columnData);
+        columnDataListLocal.add(cProfiles.indexOf(cProfile), columnData);
       } else {
 
         MetadataKey metadataKey = MetadataKey.builder().tableId(tableId).blockId(blockId).build();
 
         SType sType = getSType(cProfile.getColId(), rawDAO.getMetadata(metadataKey));
 
+        CProfile effectiveProfile = cProfile;
         if (SType.ENUM.equals(sType) || SType.HISTOGRAM.equals(sType)) {
-          // Fix for BUG to pass DType to convertIntToRaw for ENUM and HISTOGRAM
-          cProfile.setColDbTypeName(cProfile.getCsType().getDType().getValue());
+          effectiveProfile = cProfile.toBuilder()
+              .colDbTypeName(cProfile.getCsType().getDType().getValue())
+              .build();
         }
 
-        String[] columValues = getStringArrayValues(rawDAO, enumDAO, histogramDAO, converter, tableId, cProfile, blockId, timestamps);
+        String[] columValues = getStringArrayValues(rawDAO, enumDAO, histogramDAO, converter, tableId, effectiveProfile, blockId, timestamps);
 
         if (isAllValuesFiltered) {
           fillColumnData(columValues, timestamps, begin, end, columnData);
@@ -461,7 +477,7 @@ public class RawServiceImpl extends CommonServiceApi implements RawService {
           fillColumnDataFilter(columValues, indexSetFilter, timestamps, columnData);
         }
 
-        columnDataListLocal.add(cProfiles.size() == 2 ? 1 : cProfile.getColId(), columnData);
+        columnDataListLocal.add(cProfiles.indexOf(cProfile), columnData);
       }
 
     });
