@@ -4,6 +4,7 @@ import static ru.dimension.db.util.MapArrayUtil.parseStringToTypedArray;
 import static ru.dimension.db.util.MapArrayUtil.parseStringToTypedMap;
 
 import com.sleepycat.persist.EntityCursor;
+import java.math.BigDecimal;
 import java.text.Collator;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -738,15 +739,28 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
 
   private static String safe(String s) { return s == null ? "" : s; }
 
-  /** Renders FLOAT/DOUBLE keys as fixed-point ({@code %.1f}), matching the distinct output format. */
-  private String formatFloatingPoint(String value, CType cType) {
-    if (cType != CType.FLOAT && cType != CType.DOUBLE) {
+  /**
+   * Renders FLOAT/DOUBLE keys without scientific notation, without loss of precision and with at least
+   * one decimal digit (e.g. {@code 1000} -> {@code 1000.0}, {@code 1.7073877482E10} -> {@code 17073877482.0}).
+   * For {@code FLOAT} the value is normalized to its float representation first.
+   * Non-numeric or null/blank values are returned unchanged.
+   */
+  static String formatFloatingPoint(String value, CType cType) {
+    if (value == null || value.isBlank()
+        || (cType != CType.FLOAT && cType != CType.DOUBLE)) {
       return value;
     }
     try {
-      double num = Double.parseDouble(value);
-      return String.format("%.1f", num).replace(",", ".");
-    } catch (NumberFormatException e) {
+      String s = value.trim();
+      if (cType == CType.FLOAT) {
+        s = Float.toString(Float.parseFloat(s)); // 0.10000000149011612 -> 0.1
+      }
+      BigDecimal bd = new BigDecimal(s).stripTrailingZeros();
+      if (bd.scale() < 1) {
+        bd = bd.setScale(1); // 1E+3 -> 1000.0, 0 -> 0.0
+      }
+      return bd.toPlainString(); // never "E" notation
+    } catch (NumberFormatException e) { // "", NaN, Infinity
       return value;
     }
   }
@@ -1092,7 +1106,7 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
     List<String> resultList = new ArrayList<>(distinctSet);
 
     if (cType == CType.FLOAT || cType == CType.DOUBLE) {
-      resultList.sort(Comparator.comparingDouble(Double::parseDouble));
+      resultList.sort(Comparator.comparingDouble(GroupByServiceImpl::parseDoubleSafe));
     } else if (cType == CType.INT || cType == CType.LONG) {
       resultList.sort(Comparator.comparingLong(GroupByServiceImpl::parseLongSafe));
     } else if (cType == CType.STRING) {
@@ -1165,6 +1179,9 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
 
   /** Numeric sort helper that never throws on non-numeric values. */
   private static long parseLongSafe(String value) {
+    if (value == null) {
+      return Long.MIN_VALUE;
+    }
     try {
       return Long.parseLong(value.trim());
     } catch (NumberFormatException e) {
@@ -1173,6 +1190,18 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
       } catch (NumberFormatException e2) {
         return Long.MIN_VALUE;
       }
+    }
+  }
+
+  /** Numeric sort helper that never throws on non-numeric values (e.g. null/blank -> -Infinity). */
+  private static double parseDoubleSafe(String value) {
+    if (value == null) {
+      return Double.NEGATIVE_INFINITY;
+    }
+    try {
+      return Double.parseDouble(value.trim());
+    } catch (NumberFormatException e) {
+      return Double.NEGATIVE_INFINITY;
     }
   }
 
