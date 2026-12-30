@@ -703,9 +703,12 @@ public abstract class CommonServiceApi {
     Set<I> setIndexRow = new HashSet<>();
     if (timestamps.length == 0) return setIndexRow;
 
+    CType filterCType = cProfileFilter.getCsType() == null ? null : cProfileFilter.getCsType().getCType();
+    String normalizedFilter = ru.dimension.db.service.mapping.FloatingPointFormat.format(filter, filterCType);
     for (int i = 0; i < timestamps.length; i++) {
       long ts = timestamps[i];
-      if (ts >= begin && ts <= end && filter.equals(columValues[i])) {
+      String value = ru.dimension.db.service.mapping.FloatingPointFormat.format((String) columValues[i], filterCType);
+      if (ts >= begin && ts <= end && normalizedFilter.equals(value)) {
         setIndexRow.add((I) Integer.valueOf(i));
       }
     }

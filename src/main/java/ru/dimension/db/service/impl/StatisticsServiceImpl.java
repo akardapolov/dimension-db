@@ -41,6 +41,14 @@ public class StatisticsServiceImpl implements StatisticsService {
 
     return history.getLastAdded();
   }
+
+  @Override
+  public void removeStat(byte tableId) {
+    stats.remove(tableId);
+    lastAnalyzedColIdMap.remove(tableId);
+    fullPassDoneMap.remove(tableId);
+  }
+
   @Override
   public Integer getLastAnalyzedColId(byte tableId) {
     return lastAnalyzedColIdMap.get(tableId);

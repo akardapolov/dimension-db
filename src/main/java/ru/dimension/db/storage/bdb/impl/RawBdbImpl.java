@@ -12,6 +12,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import lombok.extern.log4j.Log4j2;
 import org.xerial.snappy.Snappy;
 import ru.dimension.db.metadata.CompressType;
@@ -32,6 +33,7 @@ import ru.dimension.db.storage.bdb.entity.ColumnKey;
 import ru.dimension.db.storage.bdb.entity.Metadata;
 import ru.dimension.db.storage.bdb.entity.MetadataKey;
 import ru.dimension.db.storage.bdb.entity.column.RColumn;
+import ru.dimension.db.service.mapping.Mapper;
 import ru.dimension.db.util.CachedLastLinkedHashMap;
 
 @Log4j2
@@ -49,6 +51,8 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
    */
   private final PrimaryIndex<MetadataKey, Metadata> primaryIndex;
   private final PrimaryIndex<ColumnKey, RColumn> primaryIndexDataColumn;
+
+  private static final int MIGRATION_PROGRESS_EVERY = 5000;
 
   public RawBdbImpl(EntityStore store) {
     this.primaryIndex = store.getPrimaryIndex(MetadataKey.class, Metadata.class);
@@ -378,6 +382,110 @@ public class RawBdbImpl extends QueryBdbApi implements RawDAO {
       throw new IllegalStateException(
           "Block metadata already exists: tableId=" + tableId + ", blockId=" + blockId);
     }
+  }
+
+  public int migrateIntColumnsToDouble(byte tableId,
+                                       Set<Integer> colIds) {
+    int migratedBlocks = 0;
+    MetadataKey begin = MetadataKey.builder().tableId(tableId).blockId(Long.MIN_VALUE).build();
+    MetadataKey end = MetadataKey.builder().tableId(tableId).blockId(Long.MAX_VALUE).build();
+
+    try (EntityCursor<Metadata> cursor = this.primaryIndex.entities(begin, true, end, true)) {
+      for (Metadata metadata = cursor.first(); metadata != null; metadata = cursor.next()) {
+        long blockId = metadata.getMetadataKey().getBlockId();
+        try {
+          if (mutateMetadataIntColumns(metadata, colIds)) {
+            cursor.update(metadata);
+            migratedBlocks++;
+            if (migratedBlocks % MIGRATION_PROGRESS_EVERY == 0) {
+              log.info("Migrating tableId={}: {} blocks converted so far", tableId, migratedBlocks);
+            }
+          }
+        } catch (Exception e) {
+          throw new RuntimeException("Failed to migrate INT column of tableId=" + tableId
+              + ", blockId=" + blockId, e);
+        }
+      }
+    }
+
+    return migratedBlocks;
+  }
+
+  private boolean mutateMetadataIntColumns(Metadata metadata,
+                                           Set<Integer> colIds) {
+    int[] rawColIds = metadata.getRawColIds() == null ? new int[0] : metadata.getRawColIds();
+    byte[] rawCTypeKeys = metadata.getRawCTypeKeys() == null ? new byte[0] : metadata.getRawCTypeKeys();
+    boolean changed = false;
+    byte tableId = metadata.getMetadataKey().getTableId();
+    long blockId = metadata.getMetadataKey().getBlockId();
+
+    for (int i = 0; i < rawColIds.length && i < rawCTypeKeys.length; i++) {
+      int colId = rawColIds[i];
+      if (!colIds.contains(colId) || rawCTypeKeys[i] != CType.INT.getKey()) {
+        continue;
+      }
+      migrateColumnToDouble(tableId, blockId, colId);
+      rawCTypeKeys[i] = CType.DOUBLE.getKey();
+      changed = true;
+    }
+
+    if (changed) {
+      metadata.setRawCTypeKeys(rawCTypeKeys);
+    }
+
+    return changed;
+  }
+
+  private void migrateColumnToDouble(byte tableId,
+                                     long blockId,
+                                     int colId) {
+    ColumnKey columnKey = ColumnKey.builder().tableId(tableId).blockId(blockId).colId(colId).build();
+    RColumn column = this.primaryIndexDataColumn.get(columnKey);
+    if (column == null) {
+      return;
+    }
+
+    CompressType layout = compressionTypeOf(column);
+    if (layout == CompressType.DOUBLE
+        || (layout == CompressType.NONE && column.getDataDouble() != null)) {
+      return;
+    }
+
+    boolean plainInt = layout == CompressType.NONE && column.getDataInt() != null;
+    boolean packedInt = layout == CompressType.INT && column.getDataByte() != null;
+    if (!plainInt && !packedInt) {
+      throw new IllegalStateException("Unexpected layout of INT column: " + columnKey
+          + " (compressionType=" + layout + ")");
+    }
+
+    int[] ints = rawInts(column);
+    double[] doubles = new double[ints.length];
+    for (int i = 0; i < ints.length; i++) {
+      doubles[i] = ints[i] == Mapper.INT_NULL ? Mapper.DOUBLE_NULL : ints[i];
+    }
+
+    boolean compressed = column.getCompressionType() != null
+        && column.getCompressionType() != CompressType.NONE;
+    RColumn migrated;
+    if (compressed) {
+      try {
+        migrated = RColumn.builder()
+            .columnKey(columnKey)
+            .compressionType(CompressType.DOUBLE)
+            .dataByte(Snappy.compress(doubles))
+            .build();
+      } catch (IOException e) {
+        throw new RuntimeException("Failed to compress migrated column " + columnKey, e);
+      }
+    } else {
+      migrated = RColumn.builder()
+          .columnKey(columnKey)
+          .compressionType(column.getCompressionType())
+          .dataDouble(doubles)
+          .build();
+    }
+
+    this.primaryIndexDataColumn.put(migrated);
   }
 
   @Override

@@ -746,23 +746,7 @@ public class GroupByServiceImpl extends CommonServiceApi implements GroupByServi
    * Non-numeric or null/blank values are returned unchanged.
    */
   static String formatFloatingPoint(String value, CType cType) {
-    if (value == null || value.isBlank()
-        || (cType != CType.FLOAT && cType != CType.DOUBLE)) {
-      return value;
-    }
-    try {
-      String s = value.trim();
-      if (cType == CType.FLOAT) {
-        s = Float.toString(Float.parseFloat(s)); // 0.10000000149011612 -> 0.1
-      }
-      BigDecimal bd = new BigDecimal(s).stripTrailingZeros();
-      if (bd.scale() < 1) {
-        bd = bd.setScale(1); // 1E+3 -> 1000.0, 0 -> 0.0
-      }
-      return bd.toPlainString(); // never "E" notation
-    } catch (NumberFormatException e) { // "", NaN, Infinity
-      return value;
-    }
+    return ru.dimension.db.service.mapping.FloatingPointFormat.format(value, cType);
   }
 
   @Override

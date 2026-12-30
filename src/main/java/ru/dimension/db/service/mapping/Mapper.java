@@ -32,7 +32,9 @@ import java.util.Base64;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import lombok.extern.log4j.Log4j2;
@@ -60,6 +62,11 @@ public final class Mapper {
   public static final float FLOAT_NULL = Float.MIN_VALUE;
   public static final double DOUBLE_NULL = Double.MIN_VALUE;
   public static final String STRING_NULL = "";
+
+  private static final BigDecimal MAX_EXACT_DOUBLE = BigDecimal.valueOf(2).pow(53);
+  private static final BigInteger MAX_EXACT_BIGINT = BigInteger.valueOf(1L << 53);
+  private static final long MAX_EXACT_LONG = 1L << 53;
+  private static final Set<String> PRECISION_WARNED = ConcurrentHashMap.newKeySet();
 
   private static final DateTimeFormatter UTC_DATE_TIME = new DateTimeFormatterBuilder()
       .appendPattern("yyyy-MM-dd")
@@ -392,12 +399,34 @@ public final class Mapper {
       case FLOAT64, FLOAT8, DOUBLE, DOUBLE_PRECISION, MONEY, FLOAT, FLOAT32, FLOAT4, REAL,
            DECIMAL, NUMERIC, DEC, SMALLMONEY, NUMBER:
         if (obj instanceof Number n) {
+          warnIfDoubleLosesPrecision(n, cProfile);
           return n.doubleValue();
         }
         throw cannotConvert(obj, cProfile, "double");
       default:
         throw new IllegalStateException("DType " + cProfile.getCsType().getDType()
                                             + " of column " + cProfile.getColName() + " is not a double column");
+    }
+  }
+
+  private static void warnIfDoubleLosesPrecision(Number n, CProfile cProfile) {
+    boolean beyond;
+    if (n instanceof BigDecimal bd) {
+      if (bd.precision() - bd.scale() <= 15) {
+        return;
+      }
+      beyond = bd.compareTo(MAX_EXACT_DOUBLE) > 0 || bd.compareTo(MAX_EXACT_DOUBLE.negate()) < 0;
+    } else if (n instanceof BigInteger bi) {
+      beyond = bi.abs().compareTo(MAX_EXACT_BIGINT) > 0;
+    } else if (n instanceof Long l) {
+      beyond = l > MAX_EXACT_LONG || l < -MAX_EXACT_LONG;
+    } else {
+      return;
+    }
+
+    if (beyond && PRECISION_WARNED.add(cProfile.getColName())) {
+      log.warn("Values of column {} exceed 2^53 and lose precision as DOUBLE (first: {})",
+               cProfile.getColName(), n);
     }
   }
 

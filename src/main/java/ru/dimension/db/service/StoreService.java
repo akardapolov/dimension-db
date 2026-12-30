@@ -5,6 +5,10 @@ import java.util.List;
 
 public interface StoreService {
 
+  void withTableLock(String tableName, Runnable action);
+
+  void clearTableCache(byte tableId);
+
   void putDataDirect(String tableName,
                      List<List<Object>> data);
 

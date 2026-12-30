@@ -85,6 +85,23 @@ public class StoreServiceImpl extends CommonServiceApi implements StoreService {
     return tableLocks.computeIfAbsent(tableId, k -> new ReentrantLock());
   }
 
+  @Override
+  public void withTableLock(String tableName, Runnable action) {
+    byte tableId = metaModelApi.getTableId(tableName);
+    ReentrantLock lock = lockFor(tableId);
+    lock.lock();
+    try {
+      action.run();
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  @Override
+  public void clearTableCache(byte tableId) {
+    globalConversionCache.remove(tableId);
+  }
+
   // ---------------------------------------------------------------------------------------------
   // putDataDirect
   // ---------------------------------------------------------------------------------------------

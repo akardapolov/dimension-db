@@ -4,11 +4,13 @@ import com.sleepycat.persist.EntityStore;
 import java.io.IOException;
 import java.sql.Connection;
 import java.sql.ResultSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 import lombok.extern.log4j.Log4j2;
 import ru.dimension.db.config.DBaseConfig;
@@ -22,6 +24,7 @@ import ru.dimension.db.exception.SqlColMetadataException;
 import ru.dimension.db.exception.TableNameEmptyException;
 import ru.dimension.db.handler.MetaModelHandler;
 import ru.dimension.db.handler.MetadataHandler;
+import ru.dimension.db.metadata.DataType;
 import ru.dimension.db.model.GranularityFunction;
 import ru.dimension.db.model.GroupFunction;
 import ru.dimension.db.model.MetaModel;
@@ -38,6 +41,7 @@ import ru.dimension.db.model.profile.CProfile;
 import ru.dimension.db.model.profile.SProfile;
 import ru.dimension.db.model.profile.TProfile;
 import ru.dimension.db.model.profile.cstype.CSType;
+import ru.dimension.db.model.profile.cstype.CType;
 import ru.dimension.db.model.profile.cstype.SType;
 import ru.dimension.db.model.profile.table.BType;
 import ru.dimension.db.model.profile.table.TType;
@@ -53,6 +57,7 @@ import ru.dimension.db.storage.DimensionDAO;
 import ru.dimension.db.storage.EnumDAO;
 import ru.dimension.db.storage.HistogramDAO;
 import ru.dimension.db.storage.RawDAO;
+import ru.dimension.db.storage.bdb.impl.RawBdbImpl;
 
 @Log4j2
 public abstract class CommonStore implements DStore {
@@ -226,7 +231,11 @@ public abstract class CommonStore implements DStore {
     TProfile tProfile = new TProfile().setTableName(tableName);
 
     if (metaModelExistsForTable(tableName)) {
-      if (metaModelColumModelNotTheSame(tableName, sProfile)) {
+      boolean columnLayoutChanged = columnCountDiffers(tableName, sProfile);
+      if (!columnLayoutChanged) {
+        migrateLegacyNumberIntColumns(tableName);
+      }
+      if (columnLayoutChanged || metaModelColumModelNotTheSame(tableName, sProfile)) {
         fetchMetadata.run();
       }
       updateTimestampMetadata.run();
@@ -246,15 +255,136 @@ public abstract class CommonStore implements DStore {
     return tableMetadata != null && tableMetadata.getTableId() != null;
   }
 
-  private boolean metaModelColumModelNotTheSame(String tableName,
-                                                SProfile sProfile) {
+  private boolean columnCountDiffers(String tableName,
+                                     SProfile sProfile) {
     TableMetadata tableMetadata = metaModel.getMetadata().get(tableName);
     return tableMetadata.getCProfiles().size() != sProfile.getCsTypeMap().size();
   }
 
+  private boolean canReuseTableId(String tableName) {
+    TableMetadata existing = metaModel.getMetadata().get(tableName);
+    return existing != null && existing.getTableId() != null
+        && rawDAO instanceof RawBdbImpl && !tableStoredDataExists(existing);
+  }
+
+  private byte tableIdFor(String tableName) {
+    return canReuseTableId(tableName)
+        ? metaModel.getMetadata().get(tableName).getTableId()
+        : MetaModelHandler.getNextInternalTableId(metaModel);
+  }
+
+  private void resetReusedTableState(byte tableId) {
+    if (statisticsService != null) {
+      statisticsService.removeStat(tableId);
+    }
+    if (storeService != null) {
+      storeService.clearTableCache(tableId);
+    }
+  }
+
+  private boolean metaModelColumModelNotTheSame(String tableName,
+                                                SProfile sProfile) {
+    TableMetadata tableMetadata = metaModel.getMetadata().get(tableName);
+    return tableMetadata.getCProfiles().size() != sProfile.getCsTypeMap().size()
+        || columnTypesOutdated(tableMetadata);
+  }
+
+  private boolean columnTypesOutdated(TableMetadata tableMetadata) {
+    if (rawDAO instanceof RawBdbImpl && !tableStoredDataExists(tableMetadata)) {
+      boolean outdated = tableMetadata.getCProfiles().stream().anyMatch(cProfile -> {
+        CSType csType = cProfile.getCsType();
+        CType currentCType = Mapper.isCType(cProfile);
+        return csType == null
+            || csType.getCType() == null
+            || !csType.getCType().equals(currentCType);
+      });
+      if (outdated) {
+        tableMetadata.getCProfiles().stream()
+            .filter(cProfile -> cProfile.getCsType() == null
+                || cProfile.getCsType().getCType() == null
+                || !cProfile.getCsType().getCType().equals(Mapper.isCType(cProfile)))
+            .forEach(cProfile -> log.info(
+                "Stored CType {} of column {} (tableId {}) is outdated, current mapping is {}",
+                cProfile.getCsType() == null || cProfile.getCsType().getCType() == null
+                    ? null : cProfile.getCsType().getCType(),
+                cProfile.getColName(),
+                tableMetadata.getTableId(),
+                Mapper.isCType(cProfile)));
+      }
+      return outdated;
+    }
+    return false;
+  }
+
+  private void migrateLegacyNumberIntColumns(String tableName) {
+    if (!(rawDAO instanceof RawBdbImpl rawBdb)) {
+      return;
+    }
+
+    TableMetadata tableMetadata = metaModel.getMetadata().get(tableName);
+    if (tableMetadata == null || tableMetadata.getCProfiles() == null) {
+      return;
+    }
+
+    Set<Integer> legacyRawColIds = new HashSet<>();
+    for (CProfile cProfile : tableMetadata.getCProfiles()) {
+      CSType csType = cProfile.getCsType();
+      if (csType == null
+          || !DataType.NUMBER.equals(csType.getDType())
+          || !CType.INT.equals(csType.getCType())) {
+        continue;
+      }
+      if (SType.RAW.equals(csType.getSType())) {
+        legacyRawColIds.add(cProfile.getColId());
+      } else {
+        log.warn("Column {} (table {}) has legacy NUMBER/INT type with {} storage, "
+                 + "values beyond INT range will keep failing",
+                 cProfile.getColName(), tableName, csType.getSType());
+      }
+    }
+
+    if (legacyRawColIds.isEmpty()) {
+      return;
+    }
+
+    byte tableId = tableMetadata.getTableId();
+    long startNanos = System.nanoTime();
+    storeService.withTableLock(tableName, () -> {
+      int migratedBlocks = rawBdb.migrateIntColumnsToDouble(tableId, legacyRawColIds);
+      if (store != null) {
+        store.sync();
+        store.getEnvironment().sync();
+      }
+      tableMetadata.getCProfiles().stream()
+          .filter(cProfile -> legacyRawColIds.contains(cProfile.getColId()))
+          .forEach(cProfile -> cProfile.getCsType().setCType(CType.DOUBLE));
+      log.info("Migrated {} blocks of table {} from INT to DOUBLE for {} legacy NUMBER columns in {} ms",
+               migratedBlocks, tableName, legacyRawColIds.size(),
+               (System.nanoTime() - startNanos) / 1_000_000L);
+    });
+
+    try {
+      saveMetaModel();
+    } catch (Exception e) {
+      log.warn("Failed to save meta model after type migration of table {}: {}",
+               tableName, e.getMessage());
+    }
+  }
+
+  private boolean tableStoredDataExists(TableMetadata tableMetadata) {
+    try {
+      return rawDAO.getLastBlockId(tableMetadata.getTableId()) > 0;
+    } catch (Exception e) {
+      log.warn("Cannot check stored data for tableId {}, skipping type refresh: {}",
+               tableMetadata.getTableId(), e.getMessage());
+      return true;
+    }
+  }
+
   private void fetchMetadataDirect(SProfile sProfile) {
-    byte tableId = MetaModelHandler.getNextInternalTableId(metaModel);
     String tableName = sProfile.getTableName();
+    boolean reuseTableId = canReuseTableId(tableName);
+    byte tableId = tableIdFor(tableName);
 
     if (sProfile.getCsTypeMap().isEmpty()) {
       throw new RuntimeException("Storage profile is empty");
@@ -270,13 +400,16 @@ public abstract class CommonStore implements DStore {
           .setBackendType(sProfile.getBackendType())
           .setCompression(sProfile.getCompression())
           .setCProfiles(cProfileList));
+      if (reuseTableId) {
+        resetReusedTableState(tableId);
+      }
 
       if (!BType.BERKLEYDB.equals(sProfile.getBackendType())) {
         putMetadataNonBdb(sProfile, tableId, cProfileList);
       }
 
     } catch (Exception e) {
-      log.catching(e);
+      log.error("Failed to load direct metadata for table {}: {}", tableName, e.getMessage(), e);
     }
   }
 
@@ -301,7 +434,8 @@ public abstract class CommonStore implements DStore {
       this.rawDAO.putMetadata(tableId, 0L, getByteFromList(rawCTypeKeys), rawColIds, new int[0], new int[0]);
 
     } catch (Exception e) {
-      log.catching(e);
+      log.error("Failed to write metadata for table {} (tableId {}): {}",
+                sProfile.getTableName(), tableId, e.getMessage(), e);
     }
   }
 
@@ -321,8 +455,9 @@ public abstract class CommonStore implements DStore {
     if (!BType.ORACLE.equals(sProfile.getBackendType())) {
       throw new RuntimeException("Not supported backend type: " + sProfile.getBackendType());
     }
-    byte tableId = MetaModelHandler.getNextInternalTableId(metaModel);
     String tableName = sProfile.getTableName();
+    boolean reuseTableId = canReuseTableId(tableName);
+    byte tableId = tableIdFor(tableName);
 
     try {
       List<CProfile> cProfileList = MetadataHandler.getJdbcCProfileList(connection, sqlSchemaName, sqlTableName);
@@ -344,20 +479,24 @@ public abstract class CommonStore implements DStore {
           .setBackendType(sProfile.getBackendType())
           .setCompression(sProfile.getCompression())
           .setCProfiles(cProfileList));
+      if (reuseTableId) {
+        resetReusedTableState(tableId);
+      }
 
       if (!BType.BERKLEYDB.equals(sProfile.getBackendType())) {
         putMetadataNonBdb(sProfile, tableId, cProfileList);
       }
     } catch (Exception e) {
-      log.catching(e);
+      log.error("Failed to load JDBC metadata for table {}: {}", tableName, e.getMessage(), e);
     }
   }
 
   private void fetchMetadataFromJdbc(Connection connection,
                                      String select,
                                      SProfile sProfile) {
-    byte tableId = MetaModelHandler.getNextInternalTableId(metaModel);
     String tableName = sProfile.getTableName();
+    boolean reuseTableId = canReuseTableId(tableName);
+    byte tableId = tableIdFor(tableName);
 
     try {
       List<CProfile> cProfileList = MetadataHandler.getJdbcCProfileList(connection, select);
@@ -379,12 +518,15 @@ public abstract class CommonStore implements DStore {
           .setBackendType(sProfile.getBackendType())
           .setCompression(sProfile.getCompression())
           .setCProfiles(cProfileList));
+      if (reuseTableId) {
+        resetReusedTableState(tableId);
+      }
 
       if (!BType.BERKLEYDB.equals(sProfile.getBackendType())) {
         putMetadataNonBdb(sProfile, tableId, cProfileList);
       }
     } catch (Exception e) {
-      log.catching(e);
+      log.error("Failed to load JDBC metadata for table {}: {}", tableName, e.getMessage(), e);
     }
   }
 

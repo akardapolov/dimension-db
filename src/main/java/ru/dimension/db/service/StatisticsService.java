@@ -6,6 +6,8 @@ public interface StatisticsService {
 
   boolean isStatByTableExist(byte tableId);
 
+  void removeStat(byte tableId);
+
   SType getLastSType(byte tableId, int colId, boolean isTimestamp);
 
   /** Records a new storage type decision for the column (history-based lookup, see getLastSType). */

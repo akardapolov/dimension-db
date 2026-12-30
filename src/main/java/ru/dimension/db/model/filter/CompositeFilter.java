@@ -1,10 +1,15 @@
 package ru.dimension.db.model.filter;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
 import java.util.function.Predicate;
 import lombok.Getter;
 import ru.dimension.db.model.CompareFunction;
+import ru.dimension.db.model.profile.cstype.CType;
+import ru.dimension.db.service.mapping.FloatingPointFormat;
 
 @Getter
 public class CompositeFilter {
@@ -27,13 +32,25 @@ public class CompositeFilter {
     for (int i = 0; i < conditions.size(); i++) {
       final int index = i;
       FilterCondition condition = conditions.get(i);
+      CType cType = condition.getCProfile() != null && condition.getCProfile().getCsType() != null
+          ? condition.getCProfile().getCsType().getCType() : null;
+      CompareFunction function = condition.getCompareFunction();
+      String[] data = condition.getFilterData();
+      boolean matchAll = data == null || data.length == 0;
+      String[] expected = matchAll ? new String[0] : Arrays.stream(data)
+          .filter(Objects::nonNull)
+          .map(f -> prepare(f, function, cType))
+          .toArray(String[]::new);
       predicates.add(values -> {
         if (values == null || index >= values.length) {
           return false;
         }
-
+        if (matchAll) {
+          return true;
+        }
         String value = values[index];
-        return filter(value, condition.getFilterData(), condition.getCompareFunction());
+        return value != null
+            && matches(FloatingPointFormat.format(value, cType), expected, function);
       });
     }
 
@@ -51,34 +68,22 @@ public class CompositeFilter {
     return combinedPredicate.test(values);
   }
 
-  private boolean filter(String filterValue, String[] filterData, CompareFunction compareFunction) {
-    if (filterData == null || filterData.length == 0) {
-      return true;
+  private static String prepare(String filter, CompareFunction function, CType cType) {
+    if (function != CompareFunction.CONTAIN) {
+      return FloatingPointFormat.format(filter, cType);
     }
+    boolean scientific = filter.indexOf('E') >= 0 || filter.indexOf('e') >= 0;
+    return (scientific ? FloatingPointFormat.format(filter, cType) : filter).toLowerCase(Locale.ROOT);
+  }
 
-    if (filterValue == null) {
-      return false;
-    }
-
-    switch (compareFunction) {
-      case EQUAL -> {
-        for (String filter : filterData) {
-          if (filter != null && filter.equals(filterValue)) {
-            return true;
-          }
-        }
-        return false;
-      }
+  private static boolean matches(String value, String[] expected, CompareFunction function) {
+    return switch (function) {
+      case EQUAL -> Arrays.asList(expected).contains(value);
       case CONTAIN -> {
-        String lowerValue = filterValue.toLowerCase(java.util.Locale.ROOT);
-        for (String filter : filterData) {
-          if (filter != null && lowerValue.contains(filter.toLowerCase(java.util.Locale.ROOT))) {
-            return true;
-          }
-        }
-        return false;
+        String lower = value.toLowerCase(Locale.ROOT);
+        yield Arrays.stream(expected).anyMatch(lower::contains);
       }
-      default -> throw new IllegalArgumentException("Unsupported CompareFunction: " + compareFunction);
-    }
+      default -> throw new IllegalArgumentException("Unsupported CompareFunction: " + function);
+    };
   }
 }
